@@ -24,6 +24,11 @@
 
 ## 1. Требования и установка
 
+> **Оператору (без установки Python):** используйте готовую сборку — см.
+> [раздел 7](#7-автономные-сборки-для-оператора-macos-и-windows).
+> Разделы 1–6 — для запуска из исходников и разработки.
+
+
 - Python **3.10+** (проверено на Python 3.14, macOS Apple Silicon).
 - `tkinter` (входит в стандартный Python; в Homebrew Python на macOS может
   потребоваться отдельный пакет `python-tk`, см. ниже).
@@ -300,47 +305,93 @@ DFX2GCODE_GUI_TEST=1 python -m pytest tests/test_gui_optional.py
 
 ---
 
-## 7. Сборка автономного исполняемого файла (PyInstaller)
+## 7. Автономные сборки для оператора (macOS и Windows)
 
-Оператору на рабочую машину можно передать сборку без установки Python.
+Оператору не нужно ставить Python, `ezdxf`, `shapely` и `tkinter` — достаточно
+готового архива. Сборка делается через PyInstaller и воспроизводится одной командой.
 
-### macOS (Apple Silicon)
+### Где взять готовые файлы
+
+- **GitHub → Actions**: воркфлоу «Сборка приложений»
+  (`.github/workflows/build.yml`) запускается вручную (`Run workflow`), по тегу
+  `v*` и на pull request с правками упаковки. В артефактах прогона лежат:
+  - `DFX2G-code-<версия>-macos-arm64.zip` и `.dmg` — приложение для macOS 11+
+    (Apple Silicon);
+  - `DFX2G-code-<версия>-windows-x86_64.zip` — папка с `.exe` для Windows 10/11 x64.
+- **GitHub → Releases**: при пуше тега вида `v1.0.0` те же архивы прикрепляются
+  к релизу автоматически — это удобная ссылка для новых пользователей.
+- **Локально** (см. ниже).
+
+> Windows-сборку нельзя сделать на macOS: PyInstaller не кросс-компилирует.
+> Поэтому `release/` с локальной машины содержит только сборку под её ОС, а
+> Windows-архив собирается на windows-раннере GitHub Actions (или на любом
+> компьютере с Windows).
+
+### Что внутри архива
+
+- macOS: `DFX2G-code.app`, редактируемый `config.json`, `README.txt` с инструкцией;
+  в `.dmg` дополнительно ярлык `Applications` для перетаскивания.
+- Windows: папка `DFX2G-code\` с `DFX2G-code.exe`, `_internal\` (Python, tkinter,
+  ezdxf, shapely), `config.json` и `README.txt`.
+
+Первый запуск неподписанной сборки:
+
+- macOS: правый клик → «Открыть» (или `xattr -dr com.apple.quarantine /Applications/DFX2G-code.app`).
+  Бандл подписан ad-hoc; чтобы macOS запускала его без предупреждений, нужен
+  сертификат Apple Developer ID и нотаризация.
+- Windows: «Подробнее» → «Выполнить в любом случае» (SmartScreen, программа не
+  подписана платным сертификатом).
+
+### Сборка локально
+
+Нужен Python 3.10+; для macOS — с Tk (python.org-сборка или `brew install python-tk`).
 
 ```bash
-source .venv/bin/activate
-pip install -r requirements-dev.txt
-pyinstaller --noconfirm --clean --windowed --name DFX2Gcode \
-  --add-data "config.json:." main.py
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python packaging/build.py --smoke  # сборка + упаковка + проверка CLI-конвертацией
 ```
 
-Результат: `dist/DFX2Gcode.app` (и при необходимости `dist/DFX2Gcode`). Чтобы
-оператор мог править режимы, положите редактируемый `config.json` рядом с бандлом
-(`dist/config.json`) — программа предпочтёт его встроенному. Запуск двойным кликом или
+Результат: `dist/` (сборка) и `release/` (архивы для раздачи):
 
-```bash
-open dist/DFX2Gcode.app
-```
+| ОС | В `dist/` | В `release/` |
+|---|---|---|
+| macOS | `DFX2G-code.app`, `config.json` | `...-macos-arm64.zip`, `...-macos-arm64.dmg` |
+| Windows | `DFX2G-code\DFX2G-code.exe`, `config.json` | `...-windows-x86_64.zip` |
 
-### Windows
+Полезные ключи: `--no-archive` — только собрать в `dist/`; `--smoke` — после
+сборки прогнать `examples/demo.dxf` через готовый бинарник и проверить, что `.tap`
+сформирован и не содержит команд оси Z.
 
-```bat
-.venv\Scripts\activate
-pip install -r requirements-dev.txt
-pyinstaller --noconfirm --clean --windowed --name DFX2Gcode --add-data "config.json;." main.py
-```
+Как это устроено:
 
-Результат: `dist\DFX2Gcode\DFX2Gcode.exe` (onedir) или `dist\DFX2Gcode.exe` (onefile).
-Скопируйте `config.json` рядом с `.exe`, чтобы оператор мог менять режимы. Для сборки
-одним файлом добавьте `--onefile` (запуск чуть дольше, зато один `.exe`).
+- `packaging/dfx2gcode.spec` — PyInstaller-спека (onedir, `console=False`, иконка,
+  `config.json` и `icon-1024.png` внутри сборки, на macOS — `BUNDLE` с
+  `Info.plist`: версия, идентификатор `com.tudap.dfx2gcode`, иконка).
+- `packaging/build.py` — сборка, копирование редактируемого `config.json` рядом с
+  программой, упаковка в zip/dmg, `README.txt`, smoke-тест, проверка ad-hoc подписи.
+- `packaging/version_info.txt` — ресурсы версии для свойств `DFX2G-code.exe`.
+- `packaging/assets/` — иконки `icon.icns`, `icon.ico`, `icon-1024.png`
+  (генерируются `python packaging/make_icons.py`, нужен Pillow).
+- Версия приложения задаётся в `version.py` (`APP_VERSION`); после её изменения
+  обновите и `packaging/version_info.txt`. `--version` в CLI печатает версию.
+- Кэш PyInstaller складывается в `build/pyinstaller` (`PYINSTALLER_CONFIG_DIR`),
+  поэтому сборка не зависит от профиля пользователя.
+- Intel-Mac: текущие артефакты собираются под Apple Silicon (`macos-arm64`).
+  Для Intel-маков соберите на Intel-машине тем же `packaging/build.py` или
+  добавьте в матрицу `.github/workflows/build.yml` раннер `macos-13`/`macos-15-intel`.
 
-Особенности сборки:
+### Особенности запуска собранной версии
 
-- `config.json` включается в сборку через `--add-data` и находится автоматически
-  (`sys._MEIPASS`), а внешний `config.json` рядом с exe/`.app` имеет приоритет.
-- Для запуска CLI-режима из собранного приложения на Windows используйте сборку без
-  `--windowed` (иначе вывод консоли не виден) или запускайте `python main.py`.
-- При ошибке сборки shapely/ezdxf обновите PyInstaller до версии 6+ и пересоберите
-  с `--clean`.
+- `config.json` рядом с `.app`/`.exe` имеет приоритет над встроенным — оператор
+  может менять режимы Блокнотом.
+- В GUI-сборке (`console=False`) консоли нет: вывод CLI-режима пишется в журнал
+  (`~/Library/Logs/dfx2gcode.log` на macOS, `%LOCALAPPDATA%\DFX2G-code\dfx2gcode.log`
+  на Windows), а итог показывается окном сообщения. Для автоматизации без окна
+  добавьте `--no-dialog` или переменную `DFX2GCODE_NO_DIALOG=1`.
+- CLI-режим из собранного приложения:
+  `DFX2G-code.exe --dxf ... --thickness 3 --out ...`.
 
 ---
 
@@ -348,7 +399,8 @@ pyinstaller --noconfirm --clean --windowed --name DFX2Gcode --add-data "config.j
 
 | Файл | Назначение |
 |---|---|
-| `main.py` | Точка входа: GUI по умолчанию, CLI при `--dxf`. |
+| `main.py` | Точка входа: GUI по умолчанию, CLI при `--dxf`, `--version`. |
+| `version.py` | Версия и идентификатор приложения (одни для CLI, GUI, сборок). |
 | `gui.py` | Окно оператора на `tkinter`. |
 | `config.json` | Все режимы по толщинам `1`, `1.5`, `2`, `3` мм, шаблоны G-кода, шапка, команды. |
 | `settings.py` | Загрузка/объединение `config.json`, проверка, автоподсказка ролей. |
@@ -357,6 +409,8 @@ pyinstaller --noconfirm --clean --windowed --name DFX2Gcode --add-data "config.j
 | `geometry_engine.py` | Привязка 0,0, оффсет `kerf/2` (аналитически, с откатом на shapely), направление обхода, вход/выход, защита малых отверстий. |
 | `gcode_generator.py` | Формирование текста `.tap` с нумерацией `N0010...` и порядком Кернение → Внутрь → Наружу. |
 | `converter.py` | Конвейер DXF → геометрия → G-код → запись файла (общий для GUI и CLI). |
+| `packaging/` | Сборка автономных приложений: `dfx2gcode.spec`, `build.py`, иконки, `version_info.txt`. |
+| `.github/workflows/build.yml` | CI: сборка macOS/Windows, артефакты, релиз по тегу. |
 | `tests/` | Автотесты `pytest`. |
 | `examples/demo.dxf` | Демонстрационный чертёж (слои `DRILL`, `HOLE`, `OUTER`, `MARK`). |
 

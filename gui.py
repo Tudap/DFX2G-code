@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +15,7 @@ import converter
 import dxf_parser
 import geometry_engine
 import settings
+import version
 from dxf_parser import ParsedDxf
 
 try:  # tkinter может отсутствовать в сборке Python без Tk
@@ -41,7 +43,11 @@ if TK_AVAILABLE:
 
         def __init__(self, config_path: Optional[str] = None):
             super().__init__()
-            self.title("DFX2G-code — управляющая программа для плазменного станка")
+            self.title(
+                f"DFX2G-code {version.APP_VERSION} — "
+                "управляющая программа для плазменного станка"
+            )
+            self._set_window_icon()
             self.geometry("980x780")
             self.minsize(860, 660)
 
@@ -63,6 +69,17 @@ if TK_AVAILABLE:
 
             self._build_ui()
             self._init_defaults()
+
+        def _set_window_icon(self) -> None:
+            """Иконка окна/панели задач из ресурсов сборки (если файл есть)."""
+            try:
+                icon_path = settings.bundled_resource_dir() / "icon-1024.png"
+                if not icon_path.exists():
+                    return
+                self._window_icon = tk.PhotoImage(file=str(icon_path))
+                self.iconphoto(True, self._window_icon)
+            except Exception:  # pragma: no cover - иконка не критична
+                pass
 
         # ------------------------------------------------------------------
         # Построение интерфейса
@@ -366,12 +383,25 @@ if TK_AVAILABLE:
             self.log("Готово.")
 
 
+def _enable_hidpi() -> None:
+    """Чёткий шрифт на HiDPI-экранах Windows (иначе Tk рисует «мыльно»)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - старые версии Windows
+        pass
+
+
 def launch_gui(config_path: Optional[str] = None) -> int:
     if not TK_AVAILABLE:
         raise RuntimeError(
             "Модуль tkinter недоступен в текущем Python. "
             "Установите Tk (например: brew install python-tk) или используйте CLI-режим."
         )
+    _enable_hidpi()
     try:
         app = OperatorGUI(config_path)
     except Exception as exc:

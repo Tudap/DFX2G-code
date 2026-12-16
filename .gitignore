@@ -14,7 +14,10 @@ env/
 # Сборка PyInstaller
 build/
 dist/
+release/
 *.spec
+!packaging/dfx2gcode.spec
+packaging/assets/icon.iconset/
 
 # Результаты конвертации (.tap генерируются из DXF)
 *.tap
