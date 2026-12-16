@@ -129,6 +129,25 @@ def _report_error(message: str) -> None:
         _show_message(message, ok=False)
 
 
+def _force_utf8_streams() -> None:
+    """Перевести stdout/stderr в UTF-8.
+
+    На Windows консоль/пайп по умолчанию используют cp1252/cp866, и печать
+    русского текста (в том числе при перенаправлении вывода) падает с
+    UnicodeEncodeError. ``reconfigure`` доступен с Python 3.7.
+    """
+    if not _CONSOLE_AVAILABLE:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # pragma: no cover - поток может быть уже закрыт
+            pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dfx2gcode",
@@ -259,6 +278,7 @@ def run_cli(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _ensure_streams()
+    _force_utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
 

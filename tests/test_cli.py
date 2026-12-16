@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -138,3 +139,28 @@ def test_cli_errors(tmp_path):
     proc5 = _run(["--dxf", str(dxf), "--thickness", "3", "--layers", "OUTER"])
     assert proc5.returncode == 1
     assert "формат" in proc5.stderr.lower()
+
+
+def test_cli_russian_output_under_legacy_codepage(tmp_path):
+    """Windows: stdout по умолчанию cp1252/cp866 — русский вывод не должен падать."""
+    dxf = _make_dxf(tmp_path)
+    env = dict(os.environ, PYTHONIOENCODING="cp1252")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(MAIN),
+            "--dxf",
+            str(dxf),
+            "--thickness",
+            "3",
+            "--out",
+            str(tmp_path / "out"),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Создан файл УП" in proc.stdout

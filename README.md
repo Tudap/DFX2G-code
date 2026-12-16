@@ -315,8 +315,10 @@ DFX2GCODE_GUI_TEST=1 python -m pytest tests/test_gui_optional.py
 - **GitHub → Actions**: воркфлоу «Сборка приложений»
   (`.github/workflows/build.yml`) запускается вручную (`Run workflow`), по тегу
   `v*` и на pull request с правками упаковки. В артефактах прогона лежат:
-  - `DFX2G-code-<версия>-macos-arm64.zip` и `.dmg` — приложение для macOS 11+
-    (Apple Silicon);
+  - `DFX2G-code-<версия>-macos-arm64.zip` и `.dmg` — для macOS 11+
+    (Apple Silicon, раннер `macos-15`);
+  - `DFX2G-code-<версия>-macos-x86_64.zip` и `.dmg` — для Intel-маков
+    (раннер `macos-15-intel`);
   - `DFX2G-code-<версия>-windows-x86_64.zip` — папка с `.exe` для Windows 10/11 x64.
 - **GitHub → Releases**: при пуше тега вида `v1.0.0` те же архивы прикрепляются
   к релизу автоматически — это удобная ссылка для новых пользователей.
@@ -378,9 +380,9 @@ python packaging/build.py --smoke  # сборка + упаковка + пров�
   обновите и `packaging/version_info.txt`. `--version` в CLI печатает версию.
 - Кэш PyInstaller складывается в `build/pyinstaller` (`PYINSTALLER_CONFIG_DIR`),
   поэтому сборка не зависит от профиля пользователя.
-- Intel-Mac: текущие артефакты собираются под Apple Silicon (`macos-arm64`).
-  Для Intel-маков соберите на Intel-машине тем же `packaging/build.py` или
-  добавьте в матрицу `.github/workflows/build.yml` раннер `macos-13`/`macos-15-intel`.
+- Архитектура: локально собирается только под архитектуру текущего Mac
+  (`macos-arm64` или `macos-x86_64`), а CI собирает обе версии macOS
+  (`macos-15` — Apple Silicon, `macos-15-intel` — Intel) и Windows x64.
 
 ### Особенности запуска собранной версии
 

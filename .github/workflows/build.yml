@@ -27,7 +27,9 @@ jobs:
       matrix:
         include:
           - label: macOS (Apple Silicon)
-            os: macos-14
+            os: macos-15
+          - label: macOS (Intel)
+            os: macos-15-intel
           - label: Windows (x64)
             os: windows-latest
     steps:
