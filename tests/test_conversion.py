@@ -331,8 +331,8 @@ def test_outer_circle_exact_radius(tmp_path, config):
     blocks = parse_program(res.code)
     outer_arcs = arcs(section(blocks, "Смещение Снаружи"))
     radii = sorted(round(a.radius_start, 4) for a in outer_arcs)
-    # две полуокружности радиуса 20.5 и две дуги врезки/выхода радиуса 4
-    assert radii == pytest.approx([4.0, 4.0, 20.5, 20.5], abs=1e-3)
+    # один блок на полный оборот радиуса 20.5 и две дуги врезки/выхода радиуса 4
+    assert radii == pytest.approx([4.0, 4.0, 20.5], abs=1e-3)
     path_arcs = [a for a in outer_arcs if abs(a.radius_start - 20.5) < 1e-2]
     for arc in path_arcs:
         assert arc.center == pytest.approx((100.0, 100.0), abs=1e-2)

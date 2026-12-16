@@ -49,6 +49,20 @@ def _first_motion_blocks(blocks):
     return result
 
 
+def _circle_extents(arc):
+    """Габарит полной окружности по параметрам дуги."""
+    (cx, cy) = arc.center
+    r = arc.radius_start
+    return (cx - r, cy - r, cx + r, cy + r)
+
+
+def _is_full_circle(arc, abs_tol=1e-4):
+    return (
+        abs(arc.start[0] - arc.end[0]) <= abs_tol
+        and abs(arc.start[1] - arc.end[1]) <= abs_tol
+    )
+
+
 def test_origin_modes_bottom_left_center_dxf(tmp_path, no_kerf_no_lead_config):
     dxf = _make_dxf(tmp_path)
     roles = {"DRILL": "drill", "HOLE": "inner", "OUTER": "outer"}
@@ -118,14 +132,17 @@ def test_kerf_offset_inner_and_outer(tmp_path, no_lead_config):
     # Внутрь: отверстие R4 уменьшается до R3.5 (путь реза внутри отверстия)
     inner_section = section(blocks, "Смещение Внутри")
     inner_arcs = arcs(inner_section)
-    assert len(inner_arcs) == 2  # две полуокружности (circle_arc_segments=2)
-    for arc in inner_arcs:
-        assert arc.radius_start == pytest.approx(3.5, abs=1e-3)
-        assert arc.radius_end == pytest.approx(3.5, abs=1e-3)
-        assert arc.center == pytest.approx((36.0, 36.0), abs=1e-3)
-    # Для окружности в УП выводятся только две полудуги (начало/конец на оси X)
-    inner_ext = section_xy_extents(inner_section)
-    assert inner_ext == pytest.approx((32.5, 36.0, 39.5, 36.0), abs=1e-2)
+    # Отверстие обходится ровно один раз: один блок на 360°
+    assert len(inner_arcs) == 1
+    inner_arc = inner_arcs[0]
+    assert inner_arc.radius_start == pytest.approx(3.5, abs=1e-3)
+    assert inner_arc.radius_end == pytest.approx(3.5, abs=1e-3)
+    assert inner_arc.center == pytest.approx((36.0, 36.0), abs=1e-3)
+    assert _is_full_circle(inner_arc)  # без повторного второго круга
+    # Внутрь режется по часовой стрелке — как в эталонном посте SheetCam
+    assert inner_arc.gcode == "G02"
+    inner_ext = _circle_extents(inner_arc)
+    assert inner_ext == pytest.approx((32.5, 32.5, 39.5, 39.5), abs=1e-2)
 
 
 def test_kerf_zero_keeps_exact_original_coordinates(tmp_path, no_kerf_no_lead_config):
@@ -135,12 +152,12 @@ def test_kerf_zero_keeps_exact_original_coordinates(tmp_path, no_kerf_no_lead_co
                             output_dir=tmp_path / "out", config=no_kerf_no_lead_config)
     blocks = parse_program(res.code)
     inner_arcs = arcs(section(blocks, "Смещение Внутри"))
-    assert len(inner_arcs) == 2
-    assert all(a.radius_start == pytest.approx(4.0, abs=1e-3) for a in inner_arcs)
-    assert all(a.radius_end == pytest.approx(4.0, abs=1e-3) for a in inner_arcs)
-    assert all(a.center == pytest.approx((36.0, 36.0), abs=1e-3) for a in inner_arcs)
-    inner_ext = section_xy_extents(section(blocks, "Смещение Внутри"))
-    assert inner_ext == pytest.approx((32.0, 36.0, 40.0, 36.0), abs=1e-2)
+    assert len(inner_arcs) == 1
+    assert inner_arcs[0].radius_start == pytest.approx(4.0, abs=1e-3)
+    assert inner_arcs[0].radius_end == pytest.approx(4.0, abs=1e-3)
+    assert inner_arcs[0].center == pytest.approx((36.0, 36.0), abs=1e-3)
+    inner_ext = _circle_extents(inner_arcs[0])
+    assert inner_ext == pytest.approx((32.0, 32.0, 40.0, 40.0), abs=1e-2)
 
 
 def test_small_hole_lead_reduction_and_warning(tmp_path, config):
@@ -160,12 +177,13 @@ def test_small_hole_lead_reduction_and_warning(tmp_path, config):
     inner_section = section(blocks, "Смещение Внутри")
     inner_arcs = arcs(inner_section)
 
-    # Путь отверстия: радиус 3 - 0.5 = 2.5, две полуокружности
+    # Путь отверстия: радиус 3 - 0.5 = 2.5, один проход на 360°
     path_arcs = [a for a in inner_arcs if abs(a.radius_start - 2.5) < 1e-2]
-    assert len(path_arcs) == 2
+    assert len(path_arcs) == 1
     for arc in path_arcs:
         assert arc.center == pytest.approx((50.0, 50.0), abs=1e-2)
         assert arc.radius_end == pytest.approx(2.5, abs=1e-2)
+        assert _is_full_circle(arc)
 
     # Врезка/выход: 0.35 * 2.5 = 0.875 мм < 4 мм — уменьшены
     lead_arcs = [a for a in inner_arcs if a.radius_start < 1.2]
@@ -223,9 +241,10 @@ def test_very_small_hole_disables_leads(tmp_path, config):
     res = converter.convert(dxf, 3, roles={"HOLE": "inner", "OUTER": "outer"},
                             output_dir=tmp_path / "out", config=config)
     inner_arcs = arcs(section(parse_program(res.code), "Смещение Внутри"))
-    assert len(inner_arcs) == 2
+    assert len(inner_arcs) == 1
     for arc in inner_arcs:
         assert arc.radius_start == pytest.approx(0.3, abs=1e-3)
+        assert _is_full_circle(arc)
     assert any("отключён" in w for w in res.warnings)
 
 
@@ -283,9 +302,10 @@ def test_tangent_leads_geometry(tmp_path, config):
     # Конец входа совпадает со стартом траектории отверстия (R - kerf/2 = 7.5)
     assert lead_end == pytest.approx((32.5, 15.0), abs=1e-4)
     path_arcs = arcs(inner)
-    assert len(path_arcs) >= 2
+    assert len(path_arcs) == 1
     for arc in path_arcs:
         assert arc.radius_start == pytest.approx(7.5, abs=1e-2)
+        assert _is_full_circle(arc)
     assert any("уменьшен" in w and "HOLE" in w for w in res.warnings)
 
     # Наружный контур: касательный вход в углу снаружи детали
@@ -373,8 +393,11 @@ def test_origin_center_on_single_circle(tmp_path, no_kerf_no_lead_config):
     assert res.origin_shift.dy == pytest.approx(-80.0)
     blocks = parse_program(res.code)
     outer_arcs = arcs(section(blocks, "Смещение Снаружи"))
-    assert len(outer_arcs) == 2
+    assert len(outer_arcs) == 1
     for arc in outer_arcs:
         assert arc.center == pytest.approx((0.0, 0.0), abs=1e-3)
         assert arc.radius_start == pytest.approx(10.0, abs=1e-3)
         assert arc.radius_end == pytest.approx(10.0, abs=1e-3)
+        assert _is_full_circle(arc)
+        # Наружу — против часовой стрелки
+        assert arc.gcode == "G03"

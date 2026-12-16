@@ -9,13 +9,13 @@
 
 from __future__ import annotations
 
-import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from dxf_parser import PointFeature
 from geometry_engine import LeadMove, Toolpath
+from path_model import Arc, Line
 
 Z_FORBIDDEN_TOKENS = ("G28.1", "G31")
 
@@ -113,6 +113,40 @@ def _emit_lead(
         builder.move("linear", lead.end, feed=feed)
 
 
+def _emit_arc(
+    builder: _ProgramBuilder,
+    arc: Arc,
+    feed: Optional[float],
+    max_segments: int,
+) -> None:
+    """Вывести дугу командами G02/G03 с параметрами I/J.
+
+    Полная окружность по умолчанию выводится одним блоком (``circle_arc_segments
+    = 1``), как в эталонном посте SheetCam; при ``max_segments > 1`` она делится
+    на равные части.
+    """
+    parts: List[Arc] = [arc]
+    if arc.is_full and max_segments > 1:
+        sweep = arc.sweep / float(max_segments)
+        parts = [
+            Arc(arc.center, arc.radius, arc.start_angle + sweep * index, sweep)
+            for index in range(max_segments)
+        ]
+
+    pending = feed
+    for part in parts:
+        command = "arc_ccw" if part.sweep > 0 else "arc_cw"
+        start = part.start_point()
+        builder.move(
+            command,
+            part.end_point(),
+            feed=pending,
+            i=part.center[0] - start[0],
+            j=part.center[1] - start[1],
+        )
+        pending = None
+
+
 def _emit_contour(
     builder: _ProgramBuilder,
     toolpath: Toolpath,
@@ -136,36 +170,18 @@ def _emit_contour(
         _emit_lead(builder, lead_in, feed_pending)
         feed_pending = None
 
-    if toolpath.kind == "circle" and toolpath.circle is not None:
-        cx, cy, radius = toolpath.circle
-        segments = max(2, int(builder.config.get("geometry", {}).get("circle_arc_segments", 2)))
-        current = toolpath.start
-        for k in range(1, segments + 1):
-            if k == segments:
-                end = toolpath.start
-            else:
-                angle = 2.0 * math.pi * k / segments
-                end = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
-            builder.move(
-                "arc_ccw",
-                end,
-                feed=feed_pending,
-                i=cx - current[0],
-                j=cy - current[1],
-            )
+    circle_segments = max(
+        1, int(builder.config.get("geometry", {}).get("circle_arc_segments", 1))
+    )
+    segments = list(toolpath.segments)
+    if not segments:
+        raise ValueError("Пустая траектория контура")
+    for segment in segments:
+        if isinstance(segment, Arc):
+            _emit_arc(builder, segment, feed_pending, circle_segments)
             feed_pending = None
-            current = end
-    else:
-        ring = toolpath.ring
-        if len(ring) < 3:
-            raise ValueError("Вырожденный контур траектории")
-        current = toolpath.start
-        for point in ring[1:]:
-            builder.move("linear", point, feed=feed_pending)
-            feed_pending = None
-            current = point
-        if math.hypot(current[0] - toolpath.start[0], current[1] - toolpath.start[1]) > 1e-9:
-            builder.move("linear", toolpath.start, feed=feed_pending)
+        else:
+            builder.move("linear", segment.end, feed=feed_pending)
             feed_pending = None
 
     lead_out = toolpath.lead_out

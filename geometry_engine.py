@@ -1,13 +1,19 @@
 """Геометрический движок DFX2G-code.
 
 Отвечает за:
+
 * привязку начала координат (левый нижний угол / центр / как в DXF);
-* компенсацию ширины реза ``kerf / 2`` (наружу для внешних контуров, внутрь —
-  для отверстий);
-* построение безопасного входа (lead-in) и выхода (lead-out) дугой или прямой
-  с автоматическим уменьшением длины на малых отверстиях;
-* сохранение точной формы контуров (окружности обрабатываются аналитически,
-  остальные контуры — с допуском разбиения из config.json, без упрощения в круг).
+* компенсацию ширины реза ``kerf / 2``: наружный контур смещается наружу,
+  отверстия — внутрь (в сторону отхода);
+* выбор направления обхода как в посте ``Mach3 plasma no Z``: отверстия
+  обходятся по часовой стрелке, наружный контур — против часовой;
+* построение безопасного входа (lead-in) и выхода (lead-out) касательной дугой
+  или прямой со стороны отхода, с автоматическим уменьшением длины на малых
+  отверстиях;
+* сохранение истинной формы контуров: дуги ``ARC``/``CIRCLE`` и скругления
+  полилиний смещаются **аналитически** (радиус ± kerf/2, центр сохраняется),
+  поэтому в G-код они попадают командами ``G02``/``G03`` с ``I``/``J``, а не
+  ломаной ``G01``.
 """
 
 from __future__ import annotations
@@ -19,7 +25,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
+import path_model as pm
 from dxf_parser import ContourFeature, PointFeature
+from path_model import Arc, Line, Loop, Segment
 
 Point2D = Tuple[float, float]
 Ring = List[Point2D]
@@ -70,7 +78,8 @@ class Toolpath:
     tangent_in: Point2D
     tangent_out: Point2D
     circle: Optional[Tuple[float, float, float]] = None  # смещённая окружность (cx, cy, r)
-    ring: Ring = field(default_factory=list)  # для polyline: замкнутое кольцо, ring[0] == start
+    ring: Ring = field(default_factory=list)  # сэмплированная ломаная, ring[0] == start
+    segments: List[Segment] = field(default_factory=list)  # точная траектория реза
     lead_in: Optional[LeadMove] = None
     lead_out: Optional[LeadMove] = None
     lead_reduced: bool = False
@@ -82,30 +91,6 @@ class OriginShift:
     mode: str
     dx: float
     dy: float
-
-
-# ---------------------------------------------------------------------------
-# Векторная математика
-# ---------------------------------------------------------------------------
-
-def _add(a: Point2D, b: Point2D, k: float = 1.0) -> Point2D:
-    return (a[0] + b[0] * k, a[1] + b[1] * k)
-
-
-def _sub(a: Point2D, b: Point2D) -> Point2D:
-    return (a[0] - b[0], a[1] - b[1])
-
-
-def _norm(v: Point2D) -> Point2D:
-    length = math.hypot(v[0], v[1])
-    if length <= 1e-12:
-        return (0.0, 0.0)
-    return (v[0] / length, v[1] / length)
-
-
-def _rot90(v: Point2D) -> Point2D:
-    """Поворот против часовой стрелки на 90°."""
-    return (-v[1], v[0])
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +180,7 @@ def apply_origin(
                     layer=c.layer,
                     kind="polyline",
                     points=[(x + dx, y + dy) for x, y in c.points],
+                    loop=c.loop.translated(dx, dy) if c.loop is not None else None,
                     source=c.source,
                 )
             )
@@ -211,6 +197,7 @@ class OffsetPath:
     ring: Ring = field(default_factory=list)
     circle: Optional[Tuple[float, float, float]] = None
     area: float = 0.0
+    loop: Optional[Loop] = None
 
 
 def _normalize_ring_points(points: Sequence[Point2D], eps: float = 1e-9) -> Ring:
@@ -218,75 +205,67 @@ def _normalize_ring_points(points: Sequence[Point2D], eps: float = 1e-9) -> Ring
     for x, y in points:
         if not ring or math.hypot(x - ring[-1][0], y - ring[-1][1]) > eps:
             ring.append((float(x), float(y)))
-    if len(ring) >= 2 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) <= eps:
+    if len(ring) >= 2 and math.hypot(
+        ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]
+    ) <= eps:
         ring.pop()
     return ring
 
 
-def _offset_contour(
-    contour: ContourFeature,
-    role: str,
-    half_kerf: float,
-    config: Dict[str, Any],
-    warnings: List[str],
-) -> List[OffsetPath]:
-    geo_cfg = config.get("geometry", {})
-    sign = 1.0 if role == "outer" else -1.0
-    min_radius = float(geo_cfg.get("min_contour_radius", 0.1))
-    quad_segs = int(geo_cfg.get("arc_resolution_segments", 32))
-    layer = contour.layer
-
+def contour_loop(contour: ContourFeature) -> Optional[Loop]:
+    """Точное представление контура: окружность, дуги или отрезки."""
     if contour.kind == "circle" and contour.circle is not None:
         cx, cy, r = contour.circle
-        new_r = r + sign * half_kerf
-        if new_r < min_radius:
-            warnings.append(
-                f"Слой '{layer}': окружность R={r:.3f} мм меньше компенсации реза "
-                f"(kerf/2={half_kerf:.3f} мм) — пропущена"
-            )
-            return []
-        return [
-            OffsetPath(
-                kind="circle",
-                circle=(cx, cy, new_r),
-                area=math.pi * new_r * new_r,
-            )
-        ]
-
+        return Loop([Arc((cx, cy), r, 0.0, pm.TAU)])
+    if contour.loop is not None and contour.loop.segments:
+        return contour.loop.copy()
     ring = _normalize_ring_points(contour.points)
+    if len(ring) < 3:
+        return None
+    return Loop([Line(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))])
+
+
+def _shapely_offset_loops(
+    loop: Loop,
+    distance: float,
+    config: Dict[str, Any],
+    layer: str,
+    warnings: List[str],
+) -> List[Loop]:
+    """Запасной путь: смещение через shapely (контур превращается в ломаную)."""
+    geo_cfg = config.get("geometry", {})
+    quad_segs = int(geo_cfg.get("arc_resolution_segments", 32))
+    flatten_tol = float(geo_cfg.get("flatten_tolerance", 0.01))
+    ring = _normalize_ring_points(pm.sample_loop(loop, flatten_tol))
     if len(ring) < 3:
         warnings.append(f"Слой '{layer}': вырожденный контур пропущен")
         return []
-
     try:
         poly = Polygon(ring)
     except Exception as exc:
         warnings.append(f"Слой '{layer}': не удалось построить контур ({exc}) — пропущен")
         return []
-
     if not poly.is_valid:
         fixed = poly.buffer(0)
         if fixed.is_empty:
-            warnings.append(f"Слой '{layer}': самопересекающийся контур исправить не удалось — пропущен")
+            warnings.append(
+                f"Слой '{layer}': самопересекающийся контур исправить не удалось — пропущен"
+            )
             return []
-        warnings.append(
-            f"Слой '{layer}': самопересекающийся контур автоматически исправлен"
-        )
+        warnings.append(f"Слой '{layer}': самопересекающийся контур автоматически исправлен")
         poly = fixed
-
     if poly.is_empty or poly.area <= 0:
         warnings.append(f"Слой '{layer}': контур нулевой площади пропущен")
         return []
-
     try:
-        offset = poly.buffer(sign * half_kerf, join_style="round", quad_segs=quad_segs)
+        offset = poly.buffer(distance, join_style="round", quad_segs=quad_segs)
     except Exception as exc:
         warnings.append(f"Слой '{layer}': ошибка смещения контура ({exc}) — пропущен")
         return []
-
     if offset.is_empty:
         warnings.append(
-            f"Слой '{layer}': контур меньше компенсации реза (kerf/2={half_kerf:.3f} мм) — пропущен"
+            f"Слой '{layer}': контур меньше компенсации реза "
+            f"(kerf/2={abs(distance):.3f} мм) — пропущен"
         )
         return []
 
@@ -299,10 +278,12 @@ def _offset_contour(
             f"Слой '{layer}': смещение контура распалось на {len(geoms)} части — обработаны все"
         )
     else:
-        warnings.append(f"Слой '{layer}': неожиданный результат смещения ({offset.geom_type}) — пропущен")
+        warnings.append(
+            f"Слой '{layer}': неожиданный результат смещения ({offset.geom_type}) — пропущен"
+        )
         return []
 
-    result: List[OffsetPath] = []
+    result: List[Loop] = []
     for geom in geoms:
         if geom.is_empty or geom.area <= 0:
             continue
@@ -311,77 +292,168 @@ def _offset_contour(
                 f"Слой '{layer}': во внутреннем кольце смещения возникло отверстие — "
                 "обработан только внешний контур"
             )
-        oriented = orient(geom, sign=1.0)  # внешнее кольцо против часовой стрелки
+        oriented = orient(geom, sign=1.0)
         ring_out = _normalize_ring_points(list(oriented.exterior.coords))
         if len(ring_out) < 3:
             continue
-        result.append(OffsetPath(kind="polyline", ring=ring_out, area=float(geom.area)))
+        result.append(
+            Loop(
+                [
+                    Line(ring_out[i], ring_out[(i + 1) % len(ring_out)])
+                    for i in range(len(ring_out))
+                ]
+            )
+        )
+    return result
+
+
+def _offset_contour(
+    contour: ContourFeature,
+    role: str,
+    half_kerf: float,
+    config: Dict[str, Any],
+    warnings: List[str],
+) -> List[OffsetPath]:
+    geo_cfg = config.get("geometry", {})
+    sign = 1.0 if role == "outer" else -1.0
+    distance = sign * half_kerf
+    min_radius = float(geo_cfg.get("min_contour_radius", 0.1))
+    flatten_tol = float(geo_cfg.get("flatten_tolerance", 0.01))
+    layer = contour.layer
+
+    if contour.kind == "circle" and contour.circle is not None:
+        _cx, _cy, radius = contour.circle
+        if radius + distance < min_radius:
+            warnings.append(
+                f"Слой '{layer}': окружность R={radius:.3f} мм меньше компенсации реза "
+                f"(kerf/2={half_kerf:.3f} мм) — пропущена"
+            )
+            return []
+
+    loop = contour_loop(contour)
+    if loop is None:
+        warnings.append(f"Слой '{layer}': вырожденный контур пропущен")
+        return []
+
+    oriented = pm.loop_oriented(loop, True)  # смещение считаем для обхода CCW
+    loops: List[Loop] = []
+    if abs(distance) <= 1e-12:
+        loops = [oriented]
+    else:
+        # Самопересекающийся контур аналитически смещать нельзя: отдаём его
+        # shapely, который умеет «лечить» такую геометрию через buffer(0).
+        source_is_simple = pm.loop_is_simple(oriented, flatten_tol)
+        offset_loop = (
+            pm.offset_loop(oriented, distance, min_radius=min_radius)
+            if source_is_simple
+            else None
+        )
+        if offset_loop is not None:
+            loops = [offset_loop]
+        else:
+            reason = (
+                "контур самопересекается"
+                if not source_is_simple
+                else "аналитическое смещение невозможно"
+            )
+            warnings.append(
+                f"Слой '{layer}': {reason} — использовано разбиение контура в ломаную"
+            )
+            loops = _shapely_offset_loops(oriented, distance, config, layer, warnings)
+    if not loops:
+        return []
+
+    result: List[OffsetPath] = []
+    for offset_loop in loops:
+        # Направление обхода как в эталонном посте:
+        # Внутрь — по часовой стрелке, Наружу — против.
+        offset_loop = pm.loop_oriented(offset_loop, ccw=(role == "outer"))
+        area = pm.loop_area(offset_loop)
+        is_circle = (
+            len(offset_loop.segments) == 1
+            and isinstance(offset_loop.segments[0], Arc)
+            and offset_loop.segments[0].is_full
+        )
+        if is_circle:
+            arc = offset_loop.segments[0]
+            result.append(
+                OffsetPath(
+                    kind="circle",
+                    circle=(arc.center[0], arc.center[1], arc.radius),
+                    area=area,
+                    loop=offset_loop,
+                )
+            )
+        else:
+            result.append(
+                OffsetPath(
+                    kind="polyline",
+                    ring=pm.sample_loop(offset_loop, flatten_tol),
+                    area=area,
+                    loop=offset_loop,
+                )
+            )
     return result
 
 
 # ---------------------------------------------------------------------------
-# Выбор точки старта и построение lead-in / lead-out
+# Выбор точки старта
 # ---------------------------------------------------------------------------
 
-def _anchor_midpoint(ring: Ring) -> Tuple[Ring, Point2D, Point2D, Point2D]:
-    """Старт в середине самой длинной прямой стороны кольца."""
-    n = len(ring)
-    best_i = 0
-    best_len = -1.0
-    for i in range(n):
-        a = ring[i]
-        b = ring[(i + 1) % n]
-        length = math.hypot(b[0] - a[0], b[1] - a[1])
-        if length > best_len:
-            best_len = length
-            best_i = i
-    a = ring[best_i]
-    b = ring[(best_i + 1) % n]
-    mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
-    tangent = _norm(_sub(b, a))
-    ordered = [mid] + [ring[(best_i + 1 + k) % n] for k in range(n)]
-    return ordered, mid, tangent, tangent
-
-
-def _anchor_sharpest_corner(ring: Ring) -> Optional[Tuple[Ring, Point2D, Point2D, Point2D]]:
-    """Самый острый угол кольца (для касательного входа/выхода наружных контуров)."""
-    n = len(ring)
-    if n < 3:
-        return None
-    best_i = None
+def _sharpest_junction_point(loop: Loop) -> Optional[Point2D]:
+    """Точка стыка с наибольшим изломом (для касательного входа наружу)."""
+    segments = loop.segments
+    count = len(segments)
+    best_point: Optional[Point2D] = None
     best_turn = 0.0
-    for i in range(n):
-        prev_p = ring[(i - 1) % n]
-        cur_p = ring[i]
-        next_p = ring[(i + 1) % n]
-        v_in = _norm(_sub(cur_p, prev_p))
-        v_out = _norm(_sub(next_p, cur_p))
-        if v_in == (0.0, 0.0) or v_out == (0.0, 0.0):
-            continue
-        cross = v_in[0] * v_out[1] - v_in[1] * v_out[0]
-        dot = max(-1.0, min(1.0, v_in[0] * v_out[0] + v_in[1] * v_out[1]))
+    for index in range(count):
+        tangent_in = pm.seg_tangent_end(segments[index])
+        tangent_out = pm.seg_tangent_start(segments[(index + 1) % count])
+        cross = tangent_in[0] * tangent_out[1] - tangent_in[1] * tangent_out[0]
+        dot = max(-1.0, min(1.0, tangent_in[0] * tangent_out[0] + tangent_in[1] * tangent_out[1]))
         turn = abs(math.atan2(cross, dot))
-        if turn > best_turn:
+        if turn > best_turn and turn > 1e-3:
             best_turn = turn
-            best_i = i
-    if best_i is None or best_turn < 1e-4:
-        return None
-    k = best_i
-    tangent_in = _norm(_sub(ring[k], ring[(k - 1) % n]))
-    tangent_out = _norm(_sub(ring[(k + 1) % n], ring[k]))
-    ordered = ring[k:] + ring[:k]
-    return ordered, ring[k], tangent_in, tangent_out
+            best_point = pm.seg_end(segments[index])
+    return best_point
 
 
-def _choose_anchor(
-    ring: Ring, prefer_corner: bool
-) -> Tuple[Ring, Point2D, Point2D, Point2D]:
+def _longest_line_midpoint(loop: Loop) -> Optional[Point2D]:
+    best_length = -1.0
+    best_point: Optional[Point2D] = None
+    for segment in loop.segments:
+        if isinstance(segment, Line) and segment.length > best_length:
+            best_length = segment.length
+            best_point = segment.point_at(0.5)
+    return best_point
+
+
+def choose_anchor_point(loop: Loop, prefer_corner: bool) -> Point2D:
+    """Точка начала траектории реза."""
+    if len(loop.segments) == 1:
+        segment = loop.segments[0]
+        if isinstance(segment, Arc) and segment.is_full:
+            return segment.start_point()
     if prefer_corner:
-        corner = _anchor_sharpest_corner(ring)
+        corner = _sharpest_junction_point(loop)
         if corner is not None:
             return corner
-    return _anchor_midpoint(ring)
+    midpoint = _longest_line_midpoint(loop)
+    if midpoint is not None:
+        return midpoint
+    # Контур только из дуг: середина самой длинной дуги.
+    best_length = -1.0
+    best_point = loop.start_point()
+    for segment in loop.segments:
+        if isinstance(segment, Arc) and segment.length > best_length:
+            best_length = segment.length
+            best_point = segment.point_at(0.5)
+    return best_point
 
+
+# ---------------------------------------------------------------------------
+# Построение lead-in / lead-out
+# ---------------------------------------------------------------------------
 
 def _safe_lead_length(
     requested: float,
@@ -407,33 +479,26 @@ def _build_lead(
     tangent: Point2D,
     role: str,
 ) -> LeadMove:
-    s = 1.0 if role == "inner" else -1.0
-    n_left = _rot90(tangent)
-    waste_normal = (s * n_left[0], s * n_left[1])  # нормаль в сторону отхода/отходной зоны
+    """Касательный подвод/отвод со стороны отхода.
 
+    Скрап-сторона — всегда справа по направлению движения (контуры Внутрь уже
+    развёрнуты по часовой стрелке, Наружу — против), поэтому дуга подвода
+    всегда описывается командой ``G02``, как в эталонном посте SheetCam.
+    """
+    direction = pm.right_normal(tangent)
     lead_type = lead_type.lower()
+
     if lead_type == "arc":
-        center = _add(start, waste_normal, length)
+        center = pm.move_point(start, direction, length)
         if position == "in":
-            p_start = _add(_add(start, waste_normal, length), tangent, -length)
-            end = start
-            return LeadMove("arc", p_start, end, center, "ccw" if s > 0 else "cw")
-        p_end = _add(_add(start, waste_normal, length), tangent, length)
-        return LeadMove("arc", start, p_end, center, "ccw" if s > 0 else "cw")
+            pierce = pm.move_point(center, tangent, -length)
+            return LeadMove("arc", pierce, start, center, "cw")
+        end = pm.move_point(center, pm.rot_ccw(direction), length)
+        return LeadMove("arc", start, end, center, "cw")
 
-    # Прямой (касательный/радиальный) подвод-отвод
     if position == "in":
-        if role == "inner":
-            p_start = _add(start, waste_normal, length)  # изнутри отверстия
-            return LeadMove("line", p_start, start)
-        p_start = _add(start, tangent, -length)
-        return LeadMove("line", p_start, start)
-
-    if role == "inner":
-        p_end = _add(start, waste_normal, length)  # обратно в полость отверстия
-        return LeadMove("line", start, p_end)
-    p_end = _add(start, tangent, length)
-    return LeadMove("line", start, p_end)
+        return LeadMove("line", pm.move_point(start, direction, length), start)
+    return LeadMove("line", start, pm.move_point(start, direction, length))
 
 
 def _make_leads(
@@ -502,66 +567,39 @@ def build_toolpaths(
 
     Координаты контуров должны быть уже сдвинуты под выбранную привязку 0,0.
     """
+    geo_cfg = config.get("geometry", {})
     half_kerf = float(thickness_cfg["kerf"]) / 2.0
+    flatten_tol = float(geo_cfg.get("flatten_tolerance", 0.01))
     feeds = {
         "inner": float(thickness_cfg["feed_inner"]),
         "outer": float(thickness_cfg["feed_outer"]),
     }
+    lead_types = (
+        str((thickness_cfg.get("lead_in", {}) or {}).get("type", "none")).lower(),
+        str((thickness_cfg.get("lead_out", {}) or {}).get("type", "none")).lower(),
+    )
     result: Dict[str, List[Toolpath]] = {"inner": [], "outer": []}
 
     for role in ("inner", "outer"):
+        # Касательный вход имеет смысл только в углу контура.
+        prefer_corner = role == "outer" and "tangent" in lead_types
         for contour in contours_by_role.get(role, []):
             offsets = _offset_contour(contour, role, half_kerf, config, warnings)
             for offline in offsets:
                 feed = feeds[role]
-                if offline.kind == "circle" and offline.circle is not None:
-                    cx, cy, radius = offline.circle
-                    start = (cx + radius, cy)
-                    tangent = (0.0, 1.0)
-                    eq_radius = radius
-                    lead_in, lead_out, reduced = _make_leads(
-                        start, tangent, tangent, role, contour.layer, eq_radius,
-                        thickness_cfg, config, warnings,
-                    )
-                    result[role].append(
-                        Toolpath(
-                            layer=contour.layer,
-                            role=role,
-                            feed=feed,
-                            kind="circle",
-                            start=start,
-                            tangent_in=tangent,
-                            tangent_out=tangent,
-                            circle=offline.circle,
-                            ring=[],
-                            lead_in=lead_in,
-                            lead_out=lead_out,
-                            lead_reduced=reduced,
-                            source=contour.source,
-                        )
-                    )
+                loop = offline.loop
+                if loop is None:
                     continue
+                anchor = choose_anchor_point(loop, prefer_corner)
+                split = pm.loop_split_at_point(loop, anchor)
+                if split is not None:
+                    loop = split
+                start = pm.loop_start(loop)
+                tangent_in = pm.loop_tangent_end(loop)
+                tangent_out = pm.loop_tangent_start(loop)
 
-                ring = _normalize_ring_points(offline.ring)
-                if len(ring) < 3:
-                    warnings.append(
-                        f"Слой '{contour.layer}': вырожденный контур смещения пропущен"
-                    )
-                    continue
-
-                # Для касательного подвода/отвода наружного контура стартуем в углу,
-                # чтобы прямая не шла вдоль уже прорезанной стороны.
-                lead_types = (
-                    str((thickness_cfg.get("lead_in", {}) or {}).get("type", "none")).lower(),
-                    str((thickness_cfg.get("lead_out", {}) or {}).get("type", "none")).lower(),
-                )
-                prefer_corner = role == "outer" and "tangent" in lead_types
-                ordered, start, tangent_in, tangent_out = _choose_anchor(ring, prefer_corner)
-                # Безопасный радиус: не больше эквивалентного радиуса площади и половины
-                # меньшего габарита контура (защита узких пазов/щелей от врезки в стенку).
-                xs = [p[0] for p in ring]
-                ys = [p[1] for p in ring]
-                half_min_dim = 0.5 * min(max(xs) - min(xs), max(ys) - min(ys))
+                x0, y0, x1, y1 = pm.loop_bbox(loop)
+                half_min_dim = 0.5 * min(x1 - x0, y1 - y0)
                 eq_radius = min(
                     math.sqrt(max(offline.area, 0.0) / math.pi),
                     max(half_min_dim, 0.0),
@@ -575,12 +613,13 @@ def build_toolpaths(
                         layer=contour.layer,
                         role=role,
                         feed=feed,
-                        kind="polyline",
+                        kind=offline.kind,
                         start=start,
                         tangent_in=tangent_in,
                         tangent_out=tangent_out,
-                        circle=None,
-                        ring=ordered,
+                        circle=offline.circle,
+                        ring=pm.sample_loop(loop, flatten_tol),
+                        segments=list(loop.segments),
                         lead_in=lead_in,
                         lead_out=lead_out,
                         lead_reduced=reduced,

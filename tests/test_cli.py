@@ -5,6 +5,9 @@ import sys
 from pathlib import Path
 
 import ezdxf
+import pytest
+
+from tests.gcode_utils import axis_value, motion_gcodes, parse_program, section
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / "main.py"
@@ -103,10 +106,14 @@ def test_cli_custom_config_without_leads(tmp_path):
     assert proc.returncode == 0, proc.stderr
     content = (tmp_path / "cli_detail_3мм.tap").read_text(encoding="utf-8")
     assert "F999.0" in content
-    # без lead-in первая подача наружного контура идёт сразу на контуре
-    outer_start = content.index("Смещение Снаружи")
-    outer_part = content[outer_start:]
-    assert "G02" not in outer_part and "G03" not in outer_part
+    # без lead-in первая подача наружного контура идёт сразу на контуре,
+    # без дуг подвода/отвода (дуги скруглений контура при этом допустимы)
+    blocks = parse_program(content)
+    outer = section(blocks, "Смещение Снаружи")
+    motions = [b for b in outer if motion_gcodes(b)]
+    assert motion_gcodes(motions[0]) == ["G00"]
+    assert "G01" in motion_gcodes(motions[1])
+    assert axis_value(motions[1].tokens, "F") == pytest.approx(999.0)
 
 
 def test_cli_errors(tmp_path):

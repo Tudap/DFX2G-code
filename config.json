@@ -56,7 +56,7 @@
     "flatten_tolerance": 0.01,
     "arc_resolution_segments": 32,
     "chain_tolerance": 0.05,
-    "circle_arc_segments": 2,
+    "circle_arc_segments": 1,
     "min_lead_length": 0.2,
     "lead_safety_ratio": 0.35,
     "min_contour_radius": 0.1

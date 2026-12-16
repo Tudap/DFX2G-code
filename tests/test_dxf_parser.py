@@ -167,6 +167,39 @@ def test_ellipse_and_bulge_polyline_geometry(tmp_path, config):
     assert len(rounded.points) > 10
 
 
+def test_arc_flattening_keeps_exact_bounds(tmp_path, config):
+    """Дуги сохраняются как дуги: точные габариты без приближения ломаной."""
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    doc.layers.add("OUTER")
+    msp.add_arc((0, -250), 450, 188.3051095280506, 0, dxfattribs={"layer": "OUTER"})
+    msp.add_arc((0, 0), 450, 0, 171.6948904719498, dxfattribs={"layer": "OUTER"})
+    msp.add_line((450, -250), (450, 0), dxfattribs={"layer": "OUTER"})
+    msp.add_line(
+        (-445.2808102759428, 65), (-445.2808102759428, -315), dxfattribs={"layer": "OUTER"}
+    )
+    path = _save(doc, tmp_path)
+
+    parsed = dxf_parser.load_dxf(path, config)
+    _, conts, warns = dxf_parser.interpret_layer(parsed.geometry["OUTER"], "outer", config)
+    assert len(conts) == 1
+    assert warns == []
+    bbox = conts[0].bbox()
+    # Точные габариты дуг: X [-445.2808, 450], Y [-700, 450].
+    assert bbox == pytest.approx((-445.2808102759428, -700.0, 450.0, 450.0), abs=1e-3)
+
+    # Контур собран из двух дуговых и двух прямых сегментов — без разбиения в ломаную
+    import path_model as pm
+
+    loop = conts[0].loop
+    assert loop is not None
+    kinds = [segment.kind for segment in loop.segments]
+    assert kinds.count("arc") == 2
+    assert kinds.count("line") == 2
+    arcs = [s for s in loop.segments if isinstance(s, pm.Arc)]
+    assert all(abs(a.radius - 450.0) < 1e-9 for a in arcs)
+
+
 def test_insert_block_expansion_and_drill_point(tmp_path, config):
     doc = ezdxf.new("R2010")
     block = doc.blocks.new(name="CIRCLE_PART")

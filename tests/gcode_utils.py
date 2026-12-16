@@ -174,3 +174,16 @@ def gcode_modal_positions(blocks: List[Block]) -> List[Tuple[float, float]]:
         if x is not None and y is not None:
             positions.append((x, y))
     return positions
+
+
+def sweep_degrees(arc: ArcInfo) -> float:
+    """Угол, пройденный дугой (для полной окружности start == end → 360°)."""
+    a0 = math.atan2(arc.start[1] - arc.center[1], arc.start[0] - arc.center[0])
+    a1 = math.atan2(arc.end[1] - arc.center[1], arc.end[0] - arc.center[0])
+    if abs(a0 - a1) < 1e-7:
+        return 360.0
+    if arc.gcode == "G03":
+        delta = (a1 - a0) % (2.0 * math.pi)
+    else:
+        delta = (a0 - a1) % (2.0 * math.pi)
+    return math.degrees(delta)
