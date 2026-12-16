@@ -1,0 +1,154 @@
+{
+  "config_version": 1,
+  "post_processor": "Mach3 plasma no Z.scpost",
+  "machine": "Плазмакрой / Selco Genesis 35",
+  "output": {
+    "filename_template": "{stem}_{thickness}мм.tap",
+    "thickness_format": "g"
+  },
+  "line_numbers": {
+    "start": 10,
+    "step": 10,
+    "width": 4
+  },
+  "format": {
+    "coordinate_decimals": 4,
+    "feed_decimals": 1,
+    "delay_decimals": 3
+  },
+  "header": [
+    "(Filename: {filename})",
+    "(Post processor: {post_processor})",
+    "(Date: {date})",
+    "G21 (Units: Metric)",
+    "G53 G90 G91.1 G40",
+    "F1",
+    "S500",
+    "(Part: {part})"
+  ],
+  "commands": {
+    "rapid": "G00",
+    "linear": "G01",
+    "arc_cw": "G02",
+    "arc_ccw": "G03",
+    "pierce_on": "M03",
+    "pierce_off": "M05",
+    "pause": "G04 P{value}",
+    "drill_feed_move": "G01 F{feed}",
+    "program_end": "M05 M30"
+  },
+  "operation_comments": {
+    "drill": "(Operation: Сверление, {index}, T2: Плазма, {drill_diameter} мм сверло - Глубоко)",
+    "inner": "(Operation: Смещение Внутри, {index}, T1: Плазма, {kerf} мм ширина пропила)",
+    "outer": "(Operation: Смещение Снаружи, {index}, T1: Плазма, {kerf} мм ширина пропила)"
+  },
+  "drill": {
+    "feed": 300.0,
+    "diameter": 1.0,
+    "point_dedupe_tolerance": 0.5
+  },
+  "origin": {
+    "default": "bottom-left",
+    "offset_x": 0.0,
+    "offset_y": 0.0
+  },
+  "geometry": {
+    "flatten_tolerance": 0.01,
+    "arc_resolution_segments": 32,
+    "chain_tolerance": 0.05,
+    "circle_arc_segments": 2,
+    "min_lead_length": 0.2,
+    "lead_safety_ratio": 0.35,
+    "min_contour_radius": 0.1
+  },
+  "roles": {
+    "labels": {
+      "outer": "Наружу",
+      "inner": "Внутрь",
+      "drill": "Кернение",
+      "none": "Не резать"
+    },
+    "auto_hints": [
+      {
+        "role": "drill",
+        "patterns": ["DRILL", "POINT", "MARK", "КЕРН", "ТОЧК"]
+      },
+      {
+        "role": "outer",
+        "patterns": ["OUTER", "КОНТУР", "НАРУЖ", "ПЛАТ", "PART"]
+      },
+      {
+        "role": "inner",
+        "patterns": ["HOLE", "INNER", "ОТВЕРСТ", "ВНУТР", "ВЫРЕЗ"]
+      }
+    ],
+    "default": "none",
+    "ignore_layers": ["DEFPOINTS", "0"]
+  },
+  "thicknesses": {
+    "1": {
+      "kerf": 1.0,
+      "feed_outer": 1600.0,
+      "feed_inner": 1450.0,
+      "pierce_delay_cut": 0.5,
+      "lead_in": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "lead_out": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "drill_pierce_delay": 1.0,
+      "drill_post_delay": 1.0
+    },
+    "1.5": {
+      "kerf": 1.0,
+      "feed_outer": 1400.0,
+      "feed_inner": 1300.0,
+      "pierce_delay_cut": 0.5,
+      "lead_in": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "lead_out": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "drill_pierce_delay": 1.5,
+      "drill_post_delay": 1.5
+    },
+    "2": {
+      "kerf": 1.0,
+      "feed_outer": 1200.0,
+      "feed_inner": 1100.0,
+      "pierce_delay_cut": 0.5,
+      "lead_in": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "lead_out": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "drill_pierce_delay": 2.0,
+      "drill_post_delay": 2.0
+    },
+    "3": {
+      "kerf": 1.0,
+      "feed_outer": 1100.0,
+      "feed_inner": 1000.0,
+      "pierce_delay_cut": 0.5,
+      "lead_in": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "lead_out": {
+        "type": "arc",
+        "length": 4.0
+      },
+      "drill_pierce_delay": 3.0,
+      "drill_post_delay": 3.0
+    }
+  }
+}
