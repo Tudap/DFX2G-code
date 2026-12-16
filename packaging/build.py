@@ -64,6 +64,15 @@ def platform_tag() -> str:
     )
 
 
+def configure_streams() -> None:
+    """UTF-8 для stdout/stderr: на Windows консоль по умолчанию cp1252/cp866."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def check_environment() -> None:
     if sys.version_info < (3, 10):
         raise BuildError(f"Нужен Python 3.10+, сейчас {sys.version.split()[0]}")
@@ -98,6 +107,7 @@ def run_pyinstaller() -> None:
     # пользователя и работала в песочнице/CI.
     env = dict(os.environ)
     env.setdefault("PYINSTALLER_CONFIG_DIR", str(BUILD / "pyinstaller"))
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     result = subprocess.run(command, cwd=str(ROOT), env=env)
     if result.returncode != 0:
         raise BuildError(f"PyInstaller завершился с кодом {result.returncode}")
@@ -304,6 +314,7 @@ def human_size(path: Path) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_streams()
     parser = argparse.ArgumentParser(description="Сборка DFX2G-code для текущей ОС")
     parser.add_argument("--no-archive", action="store_true", help="не упаковывать в zip/dmg")
     parser.add_argument("--smoke", action="store_true", help="проверить готовую сборку конвертацией")
