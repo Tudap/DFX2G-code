@@ -27,3 +27,6 @@ packaging/assets/icon.iconset/
 .idea/
 .vscode/
 *.log
+
+# Локальные файлы AI-агента (DSH)
+.dsh/
