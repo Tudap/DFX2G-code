@@ -21,6 +21,7 @@ packaging/assets/icon.iconset/
 
 # Результаты конвертации (.tap генерируются из DXF)
 *.tap
+!examples/demo_3мм.tap
 
 # IDE и ОС
 .DS_Store

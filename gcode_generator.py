@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -18,6 +19,7 @@ from geometry_engine import LeadMove, Toolpath
 from path_model import Arc, Line
 
 Z_FORBIDDEN_TOKENS = ("G28.1", "G31")
+_COMMAND_TOKEN_RE = re.compile(r"^[GMT]\d+(?:\.\d+)?$", re.IGNORECASE)
 
 
 def _fmt_number(value: float, decimals: int) -> str:
@@ -37,6 +39,61 @@ def _fmt_delay(value: float, decimals: int) -> str:
     return text
 
 
+def _split_gcode_commands(text: str) -> List[str]:
+    """Разделить склеенные команды на отдельные кадры.
+
+    Например, ``"G53 G90 G91.1 G40"`` превращается в четыре строки, а
+    ``"M05 M30"`` — в две. Параметры после команды остаются с ней
+    (``"G01 X.. Y.. F.."`` и ``"G40 F1"`` не разделяются внутри группы).
+    Комментарий в скобках остаётся при последней команде исходной строки.
+    """
+    result: List[str] = []
+    for raw_line in str(text).splitlines():
+        raw = raw_line.strip()
+        if not raw:
+            continue
+        parts = re.split(r"(\([^)]*\))", raw)
+        command_text = "".join(p for p in parts if not p.lstrip().startswith("("))
+        comments = " ".join(p.strip() for p in parts if p.lstrip().startswith("("))
+        tokens = command_text.split()
+        command_positions = [
+            index for index, token in enumerate(tokens)
+            if _COMMAND_TOKEN_RE.match(token)
+        ]
+        if len(command_positions) <= 1:
+            result.append(raw)
+            continue
+        groups: List[List[str]] = []
+        for position_index, start in enumerate(command_positions):
+            end = (
+                command_positions[position_index + 1]
+                if position_index + 1 < len(command_positions)
+                else len(tokens)
+            )
+            groups.append(tokens[start:end])
+        if command_positions[0] > 0:
+            groups[0] = tokens[:command_positions[0]] + groups[0]
+        for index, group in enumerate(groups):
+            line = " ".join(group)
+            if index == len(groups) - 1 and comments:
+                line += f" {comments}"
+            result.append(line)
+    return result
+
+
+def encode_tap(code: str) -> bytes:
+    """Кодировать управляющую программу для Mach3 / Блокнота Windows.
+
+    Переводы строк приводятся строго к CRLF, текст — к cp1251 (ANSI).
+    Символы, отсутствующие в cp1251 (например, эмодзи в имени файла),
+    заменяются на ``?``, чтобы файл гарантированно читался как cp1251.
+    """
+    normalized = str(code).replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized or not normalized.endswith("\n"):
+        normalized += "\n"
+    return normalized.replace("\n", "\r\n").encode("cp1251", errors="replace")
+
+
 class _ProgramBuilder:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
@@ -52,8 +109,16 @@ class _ProgramBuilder:
         self.lines: List[str] = []
 
     def emit(self, text: str) -> None:
-        self.lines.append(f"N{self.number:0{self.width}d} {text}")
-        self.number += self.step
+        # Даже если шаблон из config.json содержит перевод строки, каждый
+        # кадр остаётся отдельной строкой N с собственным номером.
+        for part in str(text).splitlines() or [""]:
+            self.lines.append(f"N{self.number:0{self.width}d} {part.strip()}")
+            self.number += self.step
+
+    def emit_commands(self, text: str) -> None:
+        """Вывести одну или несколько команд, каждую — отдельным кадром N."""
+        for line in _split_gcode_commands(text):
+            self.emit(line)
 
     def coord(self, value: float) -> str:
         return _fmt_number(value, self.coord_decimals)
@@ -218,7 +283,7 @@ def generate_program(
         "machine": config.get("machine", ""),
     }
     for template in config.get("header", []):
-        builder.comment(str(template).format(**header_ctx))
+        builder.emit_commands(str(template).format(**header_ctx))
 
     commands = config.get("commands", {})
     op_templates = config.get("operation_comments", {})
@@ -278,5 +343,5 @@ def generate_program(
         for toolpath in toolpaths:
             _emit_contour(builder, toolpath, thickness_cfg)
 
-    builder.emit(commands.get("program_end", "M05 M30"))
-    return "\n".join(builder.lines) + "\n"
+    builder.emit_commands(commands.get("program_end", "M05 M30"))
+    return "\r\n".join(builder.lines) + "\r\n"

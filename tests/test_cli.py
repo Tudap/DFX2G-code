@@ -56,8 +56,9 @@ def test_cli_generates_tap_and_prints_summary(tmp_path):
     assert "привязка 0,0: center" in proc.stdout
     out_file = out_dir / "cli_detail_3мм.tap"
     assert out_file.exists()
-    content = out_file.read_text(encoding="utf-8")
-    assert "M05 M30" in content
+    content = out_file.read_bytes().decode("cp1251")
+    assert "M05 M30" not in content
+    assert "M30" in content
     assert "G28.1" not in content
     assert "X" in content
 
@@ -105,7 +106,7 @@ def test_cli_custom_config_without_leads(tmp_path):
         "--config", str(cfg_path), "--out", str(tmp_path),
     ])
     assert proc.returncode == 0, proc.stderr
-    content = (tmp_path / "cli_detail_3мм.tap").read_text(encoding="utf-8")
+    content = (tmp_path / "cli_detail_3мм.tap").read_bytes().decode("cp1251")
     assert "F999.0" in content
     # без lead-in первая подача наружного контура идёт сразу на контуре,
     # без дуг подвода/отвода (дуги скруглений контура при этом допустимы)

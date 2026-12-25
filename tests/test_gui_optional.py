@@ -82,3 +82,59 @@ def test_gui_single_layer_not_autoselected(tmp_path):
         assert active_rows[0]["var"].get() == "Не резать"
     finally:
         app.destroy()
+
+
+@pytest.mark.skipif(
+    os.environ.get("DFX2GCODE_GUI_TEST") != "1",
+    reason="Реальный запуск окна tkinter требует графической сессии (DFX2GCODE_GUI_TEST=1)",
+)
+def test_gui_preview_and_lead_editing(tmp_path):
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    doc.layers.add("HOLE")
+    doc.layers.add("OUTER")
+    msp.add_circle((50, 50), 10, dxfattribs={"layer": "HOLE"})
+    msp.add_lwpolyline(
+        [(0, 0), (100, 0), (100, 80), (0, 80)],
+        close=True,
+        dxfattribs={"layer": "OUTER"},
+    )
+    dxf = tmp_path / "preview.dxf"
+    doc.saveas(dxf)
+
+    if not gui.TK_AVAILABLE:
+        pytest.skip("tkinter недоступен")
+    try:
+        app = gui.OperatorGUI()
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"Нет графической сессии: {exc}")
+    try:
+        app.withdraw()
+        app.load_dxf(dxf)
+        app.update_idletasks()
+        app.deiconify()
+        app.update()
+        assert app.plan is not None
+        assert app.preview_scene is not None
+        assert len(app.preview_scene.markers) == 2
+        assert app.preview.find_all()  # холст действительно что-то нарисовал
+        assert "Контуров: 2" in app.preview_hint_var.get()
+
+        key = app.plan.all_toolpaths()[0].key
+        before = app.plan.code
+        old_start = app.plan.all_toolpaths()[0].start
+        updated = app.move_lead_to_fraction(key, 0.37)
+        assert updated is not None
+        assert app.selected_toolpath_key == key
+        assert app.lead_overrides == {key: pytest.approx(0.37)}
+        assert app.plan.code != before
+        assert app.plan.all_toolpaths()[0].start != old_start
+        assert "врезок изменено: 1" in app.preview_hint_var.get()
+        assert app.preview.find_all()
+
+        app.reset_leads()
+        assert app.lead_overrides == {}
+        assert app.plan.all_toolpaths()[0].start == old_start
+        assert app.plan.code == before
+    finally:
+        app.destroy()

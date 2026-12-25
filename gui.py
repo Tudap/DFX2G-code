@@ -1,8 +1,8 @@
 """Графический интерфейс оператора DFX2G-code (tkinter).
 
 Окно позволяет выбрать DXF, толщину металла, привязку 0,0, назначить роли
-слоям, и сформировать управляющую программу .tap с отображением статистики
-и предупреждений.
+слоям, увидеть интерактивный 2D-предпросмотр детали и траектории, перенести
+точки врезки и сформировать управляющую программу .tap.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import geometry_engine
 import settings
 import version
 from dxf_parser import ParsedDxf
+from preview_scene import PreviewScene, build_preview_scene
 
 try:  # tkinter может отсутствовать в сборке Python без Tk
     import tkinter as tk
@@ -37,6 +38,7 @@ ORIGIN_LABELS = {
 
 
 if TK_AVAILABLE:
+    from preview_canvas import PreviewCanvas
 
     class OperatorGUI(tk.Tk):
         """Главное окно оператора."""
@@ -48,8 +50,8 @@ if TK_AVAILABLE:
                 "управляющая программа для плазменного станка"
             )
             self._set_window_icon()
-            self.geometry("980x780")
-            self.minsize(860, 660)
+            self.geometry("1320x880")
+            self.minsize(1060, 700)
 
             self.config_path = config_path
             self.config: Dict[str, Any] = settings.load_config(config_path)
@@ -58,6 +60,11 @@ if TK_AVAILABLE:
             self.parsed: Optional[ParsedDxf] = None
             self.dxf_path: Optional[Path] = None
             self.layer_rows: List[Dict[str, Any]] = []
+            self.plan: Optional[converter.ConversionPlan] = None
+            self.preview_scene: Optional[PreviewScene] = None
+            self.lead_overrides: Dict[str, float] = {}
+            self.selected_toolpath_key: Optional[str] = None
+            self._last_generated_path: Optional[Path] = None
 
             self.dxf_var = tk.StringVar(value="Файл не выбран")
             self.thickness_var = tk.StringVar()
@@ -66,6 +73,12 @@ if TK_AVAILABLE:
             self.offset_y_var = tk.StringVar(value="0")
             self.output_dir_var = tk.StringVar(value="")
             self.status_var = tk.StringVar(value="Выберите DXF-файл и настройте параметры.")
+            self.preview_hint_var = tk.StringVar(
+                value=(
+                    "Загрузите DXF-файл — здесь появится деталь, траектория реза, "
+                    "G00, кернение и маркеры врезки."
+                )
+            )
 
             self._build_ui()
             self._init_defaults()
@@ -87,9 +100,14 @@ if TK_AVAILABLE:
         def _build_ui(self) -> None:
             outer = ttk.Frame(self)
             outer.pack(fill="both", expand=True, padx=8, pady=8)
+            outer.columnconfigure(1, weight=1)
+            outer.rowconfigure(0, weight=1)
+
+            left = ttk.Frame(outer)
+            left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
             # 1. Выбор DXF
-            file_frame = ttk.LabelFrame(outer, text="1. Чертёж DXF")
+            file_frame = ttk.LabelFrame(left, text="1. Чертёж DXF")
             file_frame.pack(fill="x", pady=(0, 6))
             self.dxf_entry = ttk.Entry(file_frame, textvariable=self.dxf_var, state="readonly")
             self.dxf_entry.pack(side="left", fill="x", expand=True, padx=8, pady=8)
@@ -97,12 +115,9 @@ if TK_AVAILABLE:
                 side="right", padx=8, pady=8
             )
 
-            # 2. Толщина и привязка 0,0
-            params_frame = ttk.Frame(outer)
-            params_frame.pack(fill="x", pady=(0, 6))
-
-            thickness_frame = ttk.LabelFrame(params_frame, text="2. Толщина металла, мм")
-            thickness_frame.pack(side="left", fill="both", expand=True, padx=(0, 4))
+            # 2. Толщина металла
+            thickness_frame = ttk.LabelFrame(left, text="2. Толщина металла, мм")
+            thickness_frame.pack(fill="x", pady=(0, 6))
             thicknesses = sorted(
                 self.config.get("thicknesses", {}).keys(), key=lambda k: float(k)
             )
@@ -114,42 +129,45 @@ if TK_AVAILABLE:
                     text=f"{key} мм",
                     value=key,
                     variable=self.thickness_var,
-                ).pack(side="left", padx=6, pady=6)
+                    command=self._on_parameters_changed,
+                ).pack(side="left", padx=6, pady=5)
 
-            origin_frame = ttk.LabelFrame(params_frame, text="3. Привязка X=0, Y=0")
-            origin_frame.pack(side="left", fill="both", expand=True, padx=(4, 0))
+            # 3. Привязка 0,0 и сдвиг
+            origin_frame = ttk.LabelFrame(left, text="3. Привязка X=0, Y=0")
+            origin_frame.pack(fill="x", pady=(0, 6))
             for code in ("bottom-left", "center", "dxf"):
                 ttk.Radiobutton(
                     origin_frame,
                     text=ORIGIN_LABELS[code],
                     value=code,
                     variable=self.origin_var,
+                    command=self._on_parameters_changed,
                 ).pack(anchor="w", padx=8, pady=1)
-
-            offset_frame = ttk.Frame(params_frame)
-            offset_frame.pack(side="left", fill="y", padx=(8, 0))
+            offset_frame = ttk.Frame(origin_frame)
+            offset_frame.pack(fill="x", padx=8, pady=(2, 6))
             ttk.Label(offset_frame, text="Сдвиг X, мм:").grid(row=0, column=0, sticky="e", pady=2)
-            ttk.Entry(offset_frame, textvariable=self.offset_x_var, width=8).grid(
-                row=0, column=1, sticky="w", pady=2
-            )
-            ttk.Label(offset_frame, text="Сдвиг Y, мм:").grid(row=1, column=0, sticky="e", pady=2)
-            ttk.Entry(offset_frame, textvariable=self.offset_y_var, width=8).grid(
-                row=1, column=1, sticky="w", pady=2
-            )
+            offset_x_entry = ttk.Entry(offset_frame, textvariable=self.offset_x_var, width=8)
+            offset_x_entry.grid(row=0, column=1, sticky="w", padx=(4, 12), pady=2)
+            ttk.Label(offset_frame, text="Сдвиг Y, мм:").grid(row=0, column=2, sticky="e", pady=2)
+            offset_y_entry = ttk.Entry(offset_frame, textvariable=self.offset_y_var, width=8)
+            offset_y_entry.grid(row=0, column=3, sticky="w", padx=(4, 0), pady=2)
+            for entry in (offset_x_entry, offset_y_entry):
+                entry.bind("<Return>", self._on_offset_changed)
+                entry.bind("<FocusOut>", self._on_offset_changed)
 
-            # 3. Слои
-            layers_frame = ttk.LabelFrame(outer, text="4. Слои DXF и роли")
+            # 4. Слои
+            layers_frame = ttk.LabelFrame(left, text="4. Слои DXF и роли")
             layers_frame.pack(fill="both", expand=True, pady=(0, 6))
 
             header = ttk.Frame(layers_frame)
             header.pack(fill="x", padx=8, pady=(6, 2))
-            ttk.Label(header, text="Слой", width=32).pack(side="left")
-            ttk.Label(header, text="Объектов", width=12).pack(side="left")
+            ttk.Label(header, text="Слой", width=29).pack(side="left")
+            ttk.Label(header, text="Объектов", width=10).pack(side="left")
             ttk.Label(header, text="Роль").pack(side="left")
 
             canvas_wrap = ttk.Frame(layers_frame)
             canvas_wrap.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-            self.layers_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, height=190)
+            self.layers_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, height=135)
             scrollbar = ttk.Scrollbar(canvas_wrap, orient="vertical", command=self.layers_canvas.yview)
             self.layers_canvas.configure(yscrollcommand=scrollbar.set)
             self.layers_canvas.pack(side="left", fill="both", expand=True)
@@ -170,50 +188,134 @@ if TK_AVAILABLE:
             )
             self.layers_placeholder.pack(anchor="w", padx=4, pady=8)
 
-            # 4. Папка сохранения
-            out_frame = ttk.Frame(outer)
-            out_frame.pack(fill="x", pady=(0, 6))
+            # 5. Папка сохранения
+            out_frame = ttk.Frame(left)
+            out_frame.pack(fill="x", pady=(0, 4))
             ttk.Label(out_frame, text="Папка сохранения .tap (необязательно):").pack(
-                side="left", padx=(0, 6)
+                anchor="w", pady=(0, 2)
             )
-            ttk.Entry(out_frame, textvariable=self.output_dir_var).pack(
+            out_row = ttk.Frame(out_frame)
+            out_row.pack(fill="x")
+            ttk.Entry(out_row, textvariable=self.output_dir_var).pack(
                 side="left", fill="x", expand=True, padx=(0, 6)
             )
-            ttk.Button(out_frame, text="Обзор...", command=self.choose_output_dir).pack(side="right")
+            ttk.Button(out_row, text="Обзор...", command=self.choose_output_dir).pack(side="right")
             ttk.Label(
-                outer,
-                text="Если папка не указана, .tap сохраняется рядом с исходным DXF. "
+                left,
+                text="Если папка не указана, .tap сохраняется рядом с DXF. "
                 "Имя файла: <имя>_<толщина>мм.tap",
                 foreground="#555555",
+                wraplength=390,
+                justify="left",
             ).pack(anchor="w", pady=(0, 6))
 
-            # 5. Кнопка запуска
-            action_frame = ttk.Frame(outer)
-            action_frame.pack(fill="x", pady=(0, 6))
-            ttk.Button(
+            # 6. Кнопка запуска и статус
+            action_frame = ttk.Frame(left)
+            action_frame.pack(fill="x", pady=(0, 4))
+            self.generate_button = ttk.Button(
                 action_frame, text="Сформировать .tap", command=self.generate
-            ).pack(side="left")
-            ttk.Label(
-                action_frame, textvariable=self.status_var, foreground="#0B5CAD"
-            ).pack(side="left", padx=12)
+            )
+            self.generate_button.pack(side="left")
+            self.status_label = ttk.Label(
+                left,
+                textvariable=self.status_var,
+                foreground="#0B5CAD",
+                wraplength=390,
+                justify="left",
+            )
+            self.status_label.pack(fill="x", pady=(2, 0))
 
-            # 6. Лог
-            log_frame = ttk.LabelFrame(outer, text="Журнал")
-            log_frame.pack(fill="both", expand=True)
-            self.log_text = tk.Text(log_frame, height=9, state="disabled", wrap="word")
+            # Правая часть: предпросмотр и журнал
+            right = ttk.Frame(outer)
+            right.grid(row=0, column=1, sticky="nsew")
+            right.columnconfigure(0, weight=1)
+            right.rowconfigure(0, weight=1)
+
+            preview_frame = ttk.LabelFrame(
+                right, text="5. Визуальный просмотр детали и траектории"
+            )
+            preview_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
+            preview_frame.columnconfigure(0, weight=1)
+            preview_frame.rowconfigure(2, weight=1)
+
+            toolbar = ttk.Frame(preview_frame)
+            toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+            self.fit_button = ttk.Button(
+                toolbar, text="Вписать в экран", command=self.fit_preview
+            )
+            self.fit_button.pack(side="left")
+            self.reset_leads_button = ttk.Button(
+                toolbar, text="Сбросить врезки", command=self.reset_leads
+            )
+            self.reset_leads_button.pack(side="left", padx=(6, 0))
+            self.refresh_preview_button = ttk.Button(
+                toolbar, text="Обновить", command=self.refresh_preview_from_button
+            )
+            self.refresh_preview_button.pack(side="left", padx=(6, 0))
+
+            legend = ttk.Frame(preview_frame)
+            legend.grid(row=1, column=0, sticky="w", padx=8, pady=(0, 4))
+            for text, color in (
+                ("исходный DXF", "#64748b"),
+                ("резы: внутрь", "#0284c7"),
+                ("наружу", "#059669"),
+                ("G00", "#2563eb"),
+                ("lead-in", "#d97706"),
+                ("lead-out", "#db2777"),
+                ("врезка", "#a16207"),
+                ("кернение", "#e11d48"),
+            ):
+                ttk.Label(legend, text=text, foreground=color).pack(side="left", padx=(0, 10))
+
+            self.preview = PreviewCanvas(
+                preview_frame,
+                on_lead_move=self._on_lead_move_request,
+                on_selection_change=self._on_preview_selection,
+            )
+            self.preview.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 4))
+            self.preview_hint_label = ttk.Label(
+                preview_frame,
+                textvariable=self.preview_hint_var,
+                wraplength=760,
+                justify="left",
+            )
+            self.preview_hint_label.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 6))
+
+            # 7. Журнал
+            log_frame = ttk.LabelFrame(right, text="Журнал")
+            log_frame.grid(row=1, column=0, sticky="ew")
+            self.log_text = tk.Text(log_frame, height=6, state="disabled", wrap="word")
             log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
             self.log_text.configure(yscrollcommand=log_scroll.set)
-            self.log_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
-            log_scroll.pack(side="right", fill="y", padx=(0, 8), pady=8)
+            self.log_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
+            log_scroll.pack(side="right", fill="y", padx=(0, 8), pady=6)
 
             self._configure_canvas_scroll()
 
         def _configure_canvas_scroll(self) -> None:
             def _on_mousewheel(event):
-                self.layers_canvas.yview_scroll(int(-event.delta / 3), "units")
+                delta = int(getattr(event, "delta", 0) or 0)
+                if abs(delta) >= 120:
+                    units = int(-delta / 120)
+                else:
+                    units = -1 if delta > 0 else 1
+                self.layers_canvas.yview_scroll(units, "units")
+                return "break"
 
-            self.layers_canvas.bind("<Enter>", lambda _e: self.layers_canvas.bind_all("<MouseWheel>", _on_mousewheel))
-            self.layers_canvas.bind("<Leave>", lambda _e: self.layers_canvas.unbind_all("<MouseWheel>"))
+            self.layers_canvas.bind(
+                "<Enter>",
+                lambda _e: self.layers_canvas.bind_all("<MouseWheel>", _on_mousewheel),
+            )
+            self.layers_canvas.bind(
+                "<Leave>",
+                lambda _e: self.layers_canvas.unbind_all("<MouseWheel>"),
+            )
+            self.layers_canvas.bind(
+                "<Button-4>", lambda _e: self.layers_canvas.yview_scroll(-1, "units")
+            )
+            self.layers_canvas.bind(
+                "<Button-5>", lambda _e: self.layers_canvas.yview_scroll(1, "units")
+            )
 
         def _init_defaults(self) -> None:
             mode = self.config.get("origin", {}).get("default", "bottom-left")
@@ -224,8 +326,10 @@ if TK_AVAILABLE:
             self.origin_var.set(canonical)
             self.offset_x_var.set(str(self.config.get("origin", {}).get("offset_x", 0)))
             self.offset_y_var.set(str(self.config.get("origin", {}).get("offset_y", 0)))
-            self.log("DFX2G-code готов к работе. Постпроцессор: "
-                     + str(self.config.get("post_processor", "")))
+            self.log(
+                "DFX2G-code готов к работе. Постпроцессор: "
+                + str(self.config.get("post_processor", ""))
+            )
 
         # ------------------------------------------------------------------
         # Журнал
@@ -257,6 +361,11 @@ if TK_AVAILABLE:
                 return
             self.parsed = parsed
             self.dxf_path = path
+            self.plan = None
+            self.preview_scene = None
+            self.lead_overrides.clear()
+            self.selected_toolpath_key = None
+            self._last_generated_path = None
             self.dxf_var.set(str(path))
             self._rebuild_layers()
             self.status_var.set(
@@ -265,6 +374,7 @@ if TK_AVAILABLE:
             self.log(f"Загружен DXF: {path}")
             for warning in parsed.warnings:
                 self.log(f"Предупреждение: {warning}")
+            self.refresh_preview(fit=True)
 
         def _clear_layers(self) -> None:
             for child in self.layers_inner.winfo_children():
@@ -303,12 +413,13 @@ if TK_AVAILABLE:
                 var = tk.StringVar(value=self.role_labels.get(suggested, self.role_labels["none"]))
                 row = ttk.Frame(self.layers_inner)
                 row.pack(fill="x", pady=1)
-                ttk.Label(row, text=layer.name, width=32).pack(side="left")
-                ttk.Label(row, text=str(layer.entity_count), width=12).pack(side="left")
+                ttk.Label(row, text=layer.name, width=29).pack(side="left")
+                ttk.Label(row, text=str(layer.entity_count), width=10).pack(side="left")
                 combo = ttk.Combobox(
-                    row, textvariable=var, values=values, state="readonly", width=18
+                    row, textvariable=var, values=values, state="readonly", width=16
                 )
                 combo.pack(side="left")
+                combo.bind("<<ComboboxSelected>>", self._on_layer_role_changed)
                 self.layer_rows.append(
                     {"name": layer.name, "count": layer.entity_count, "var": var, "combo": combo}
                 )
@@ -321,6 +432,7 @@ if TK_AVAILABLE:
             directory = filedialog.askdirectory(title="Выберите папку для сохранения .tap")
             if directory:
                 self.output_dir_var.set(directory)
+                self._last_generated_path = None
 
         def _parse_offset(self, var: tk.StringVar, label: str) -> float:
             raw = var.get().strip().replace(",", ".")
@@ -331,37 +443,253 @@ if TK_AVAILABLE:
             except ValueError:
                 raise ValueError(f"Некорректное значение сдвига {label}: {var.get()!r}")
 
+        def _current_roles(self) -> Dict[str, str]:
+            roles: Dict[str, str] = {}
+            for row in self.layer_rows:
+                label = row["var"].get()
+                roles[row["name"]] = self.role_label_to_code.get(label, "none")
+            return roles
+
+        def _prune_overrides(self, plan: converter.ConversionPlan) -> None:
+            """Убрать переопределения несуществующих контуров и синхронизировать план."""
+            valid_keys = {toolpath.key for toolpath in plan.all_toolpaths()}
+            pruned = {key: value for key, value in self.lead_overrides.items() if key in valid_keys}
+            self.lead_overrides = pruned
+            if plan.lead_overrides != pruned:
+                plan.lead_overrides = dict(pruned)
+                plan.rebuild()
+
+        def refresh_preview(self, fit: bool = False) -> None:
+            """Пересобрать план и холст по текущим параметрам интерфейса."""
+            if self.dxf_path is None or self.parsed is None:
+                self.plan = None
+                self.preview_scene = None
+                self.preview.set_scene(None, fit=True)
+                self.preview_hint_var.set(
+                    "Загрузите DXF-файл — здесь появится деталь, траектория реза, "
+                    "G00, кернение и маркеры врезки."
+                )
+                return
+            try:
+                offset_x = self._parse_offset(self.offset_x_var, "X")
+                offset_y = self._parse_offset(self.offset_y_var, "Y")
+            except ValueError as exc:
+                self.preview_hint_var.set(str(exc))
+                return
+            try:
+                plan = converter.build_plan(
+                    self.dxf_path,
+                    self.thickness_var.get(),
+                    roles=self._current_roles(),
+                    origin=self.origin_var.get(),
+                    output_dir=self.output_dir_var.get().strip() or None,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    config=self.config,
+                    lead_overrides=dict(self.lead_overrides),
+                    strict=False,
+                )
+            except Exception as exc:
+                self.plan = None
+                self.preview_scene = None
+                self.selected_toolpath_key = None
+                self.preview.set_scene(None, fit=fit)
+                self.preview_hint_var.set(f"Предпросмотр недоступен: {exc}")
+                return
+
+            self.plan = plan
+            self._prune_overrides(plan)
+            valid_keys = {toolpath.key for toolpath in plan.all_toolpaths()}
+            if self.selected_toolpath_key not in valid_keys:
+                self.selected_toolpath_key = None
+            self.preview_scene = build_preview_scene(plan)
+            self.preview.set_scene(
+                self.preview_scene,
+                plan.all_toolpaths(),
+                selected_key=self.selected_toolpath_key,
+                fit=fit,
+            )
+            self._update_preview_hint()
+
+        def refresh_preview_from_button(self) -> None:
+            self._last_generated_path = None
+            self.refresh_preview(fit=True)
+
+        def _update_preview_hint(self) -> None:
+            if self.plan is None:
+                self.preview_hint_var.set(
+                    "Загрузите DXF-файл — здесь появится предпросмотр детали и траектории."
+                )
+                return
+            toolpaths = self.plan.all_toolpaths()
+            if not self.plan.has_geometry:
+                self.preview_hint_var.set(
+                    "Активная геометрия не выбрана. Назначьте роли слоёв "
+                    "(Наружу / Внутрь / Кернение), чтобы построить траектории."
+                )
+                return
+            base = (
+                f"Контуров: {len(toolpaths)} · кернение: {len(self.plan.drill_points)} · "
+                f"врезок изменено: {len(self.lead_overrides)}. "
+            )
+            selected = next(
+                (tp for tp in toolpaths if tp.key == self.selected_toolpath_key), None
+            )
+            if selected is not None:
+                number = toolpaths.index(selected) + 1
+                role_name = "Внутрь" if selected.role == "inner" else "Наружу"
+                self.preview_hint_var.set(
+                    base
+                    + f"Выбран контур №{number} ({role_name}). Кликните по нужному месту "
+                    "его периметра, чтобы перенести врезку. "
+                    "Тяните мышью для сдвига, колесо — масштаб."
+                )
+            else:
+                self.preview_hint_var.set(
+                    base
+                    + "Кликните по контуру или маркеру врезки, затем — по нужному месту "
+                    "контура, чтобы перенести врезку. Тяните мышью для сдвига, "
+                    "колесо — масштаб."
+                )
+
+        def _on_preview_selection(self, key: Optional[str]) -> None:
+            self.selected_toolpath_key = key
+            self._update_preview_hint()
+
+        def _on_lead_move_request(self, key: str, fraction: float) -> None:
+            self.move_lead_to_fraction(key, fraction)
+
+        def move_lead_to_fraction(
+            self, key: str, fraction: float, update_file: bool = True
+        ) -> Optional[Any]:
+            """Перенести врезку контура и обновить холст, lead-in/out и G-код."""
+            if self.plan is None:
+                return None
+            try:
+                toolpath = self.plan.set_lead_fraction(key, fraction)
+            except (ValueError, KeyError) as exc:
+                self.log(f"Не удалось перенести врезку: {exc}")
+                return None
+            self.lead_overrides = dict(self.plan.lead_overrides)
+            self.selected_toolpath_key = key
+            self.preview_scene = build_preview_scene(self.plan)
+            self.preview.set_scene(
+                self.preview_scene,
+                self.plan.all_toolpaths(),
+                selected_key=key,
+                fit=False,
+            )
+            self._update_preview_hint()
+            number = self.plan.all_toolpaths().index(toolpath) + 1
+            self.log(
+                f"Врезка контура №{number} перенесена; lead-in/lead-out и G-код пересчитаны."
+            )
+            if (
+                update_file
+                and self._last_generated_path is not None
+                and self._last_generated_path == self.plan.output_path
+            ):
+                try:
+                    self.plan.write()
+                    self.log(f"Файл УП обновлён: {self.plan.output_path}")
+                except OSError as exc:
+                    self.log(f"Не удалось обновить файл УП: {exc}")
+            return toolpath
+
+        def reset_leads(self) -> None:
+            """Сбросить все точки врезки к автоматическому положению."""
+            if self.plan is None:
+                return
+            changed = bool(self.lead_overrides or self.plan.lead_overrides)
+            self.lead_overrides.clear()
+            self.plan.reset_leads()
+            self.preview_scene = build_preview_scene(self.plan)
+            self.preview.set_scene(
+                self.preview_scene,
+                self.plan.all_toolpaths(),
+                selected_key=self.selected_toolpath_key,
+                fit=False,
+            )
+            self._update_preview_hint()
+            if changed:
+                self.log(
+                    "Точки врезки сброшены к автоматическому положению; "
+                    "lead-in/lead-out и G-код пересчитаны."
+                )
+            if (
+                changed
+                and self._last_generated_path is not None
+                and self._last_generated_path == self.plan.output_path
+            ):
+                try:
+                    self.plan.write()
+                    self.log(f"Файл УП обновлён: {self.plan.output_path}")
+                except OSError as exc:
+                    self.log(f"Не удалось обновить файл УП: {exc}")
+
+        def fit_preview(self) -> None:
+            self.preview.fit_to_screen()
+
+        def _on_parameters_changed(self, fit: bool = True) -> None:
+            self._last_generated_path = None
+            self.refresh_preview(fit=fit)
+
+        def _on_offset_changed(self, _event: Any = None) -> None:
+            self._on_parameters_changed(fit=True)
+
+        def _on_layer_role_changed(self, _event: Any = None) -> None:
+            # Порядок траекторий и ключи контуров зависят от роли слоя, поэтому
+            # ручные врезки после смены ролей сбрасываем.
+            self.lead_overrides.clear()
+            self.selected_toolpath_key = None
+            self._last_generated_path = None
+            self.refresh_preview(fit=True)
+
         def generate(self) -> None:
             if self.dxf_path is None or self.parsed is None:
                 messagebox.showwarning("Нет DXF", "Сначала выберите DXF-файл.")
                 return
-            roles: Dict[str, str] = {}
-            for row in self.layer_rows:
-                label = row["var"].get()
-                code = self.role_label_to_code.get(label, "none")
-                roles[row["name"]] = code
             try:
                 offset_x = self._parse_offset(self.offset_x_var, "X")
                 offset_y = self._parse_offset(self.offset_y_var, "Y")
                 output_dir = self.output_dir_var.get().strip() or None
                 self.status_var.set("Формирование .tap...")
                 self.update_idletasks()
-                result = converter.convert(
+                plan = converter.build_plan(
                     self.dxf_path,
                     self.thickness_var.get(),
-                    roles=roles,
+                    roles=self._current_roles(),
                     origin=self.origin_var.get(),
                     output_dir=output_dir,
                     offset_x=offset_x,
                     offset_y=offset_y,
                     config=self.config,
+                    lead_overrides=dict(self.lead_overrides),
+                    strict=True,
                 )
+                self.plan = plan
+                self._prune_overrides(plan)
+                self.selected_toolpath_key = (
+                    self.selected_toolpath_key
+                    if any(tp.key == self.selected_toolpath_key for tp in plan.all_toolpaths())
+                    else None
+                )
+                result = plan.write()
             except Exception as exc:
                 self.status_var.set("Ошибка формирования .tap")
                 self.log(f"ОШИБКА: {exc}")
                 messagebox.showerror("Ошибка формирования .tap", str(exc))
                 return
 
+            self._last_generated_path = Path(result.output_path)
+            self.preview_scene = build_preview_scene(plan)
+            self.preview.set_scene(
+                self.preview_scene,
+                plan.all_toolpaths(),
+                selected_key=self.selected_toolpath_key,
+                fit=False,
+            )
+            self._update_preview_hint()
             self.status_var.set(f"Готово: {result.output_path}")
             self.log("")
             self.log(f"Создан файл УП: {result.output_path}")

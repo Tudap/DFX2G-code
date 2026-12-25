@@ -67,7 +67,16 @@ def section(blocks: List[Block], keyword: str) -> List[Block]:
     ops = operations(blocks)
     for pos, (index, comment) in enumerate(ops):
         if keyword in comment:
-            end = ops[pos + 1][0] if pos + 1 < len(ops) else len(blocks)
+            if pos + 1 < len(ops):
+                end = ops[pos + 1][0]
+            else:
+                # Конец программы теперь тоже разбит на отдельные кадры:
+                # M05 и M30 не относятся к последней операции.
+                end = len(blocks)
+                if blocks and blocks[-1].tokens == ["M30"]:
+                    end -= 1
+                    if end > 0 and blocks[end - 1].tokens == ["M05"]:
+                        end -= 1
             return blocks[index:end]
     raise AssertionError(f"Операция {keyword!r} не найдена")
 

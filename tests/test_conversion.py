@@ -48,7 +48,7 @@ def test_auto_roles_and_standard_conversion(tmp_path, config):
     out = tmp_path / "detail_3мм.tap"
     assert res.output_path == str(out)
     assert out.exists()
-    assert out.read_text(encoding="utf-8") == res.code
+    assert out.read_bytes().decode("cp1251") == res.code
 
 
 def test_no_z_axis_and_no_forbidden_commands(tmp_path, config):
@@ -228,11 +228,15 @@ def test_header_numbering_and_comments(tmp_path, config):
     assert blocks[1].text == "(Post processor: Mach3 plasma no Z.scpost)"
     assert blocks[2].text == "(Date: 06.11.2026)"
     assert blocks[3].tokens == ["G21"]
-    assert blocks[4].tokens == ["G53", "G90", "G91.1", "G40"]
-    assert blocks[5].tokens == ["F1"]
-    assert blocks[6].tokens == ["S500"]
-    assert blocks[7].text == "(Part: detail)"
-    assert blocks[-1].tokens == ["M05", "M30"]
+    # Склеенные G-команды разбиты на отдельные кадры с собственными номерами.
+    assert [blocks[i].tokens for i in range(4, 8)] == [
+        ["G53"], ["G90"], ["G91.1"], ["G40"],
+    ]
+    assert blocks[8].tokens == ["F1"]
+    assert blocks[9].tokens == ["S500"]
+    assert blocks[10].text == "(Part: detail)"
+    assert blocks[-2].tokens == ["M05"]
+    assert blocks[-1].tokens == ["M30"]
     # комментарии операций с шириной пропила
     assert any("Сверление" in (b.comment or "") for b in blocks)
     assert any("Смещение Внутри" in (b.comment or "") and "ширина пропила" in (b.comment or "") for b in blocks)

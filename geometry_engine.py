@@ -84,6 +84,10 @@ class Toolpath:
     lead_out: Optional[LeadMove] = None
     lead_reduced: bool = False
     source: str = ""
+    key: str = ""  # стабильный идентификатор контура в пределах программы
+    base_loop: Optional[Loop] = None  # полный смещённый контур до разрыва
+    lead_fraction: float = 0.0  # начало реза — доля длины base_loop [0, 1)
+    lead_custom: bool = False  # точка врезки задана оператором
 
 
 @dataclass
@@ -557,15 +561,93 @@ def _make_leads(
 # Построение траекторий реза
 # ---------------------------------------------------------------------------
 
+def _build_cut_toolpath(
+    offline: OffsetPath,
+    *,
+    role: str,
+    layer: str,
+    source: str,
+    feed: float,
+    key: str,
+    prefer_corner: bool,
+    flatten_tol: float,
+    override_fraction: Optional[float],
+    thickness_cfg: Dict[str, Any],
+    config: Dict[str, Any],
+    warnings: List[str],
+) -> Optional[Toolpath]:
+    """Собрать траекторию одного смещённого контура.
+
+    Точка начала реза задаётся долей длины полного (неразорванного)
+    смещённого контура. Это позволяет оператору перенести врезку в любую
+    точку периметра и заново рассчитать касательные, lead-in и lead-out.
+    """
+    base_loop = offline.loop
+    if base_loop is None or not base_loop.segments:
+        return None
+
+    if override_fraction is None:
+        automatic_anchor = choose_anchor_point(base_loop, prefer_corner)
+        _, automatic_fraction, _ = pm.loop_nearest_point(base_loop, automatic_anchor)
+        lead_fraction = automatic_fraction % 1.0
+        anchor = pm.loop_point_at_fraction(base_loop, lead_fraction)
+    else:
+        lead_fraction = float(override_fraction) % 1.0
+        anchor = pm.loop_point_at_fraction(base_loop, lead_fraction)
+
+    # Допуск чуть больше машинного: точка получена интерполяцией по длине
+    # дуги и может отличаться от идеальной окружности на 1e-10.
+    split = pm.loop_split_at_point(base_loop, anchor, tol=1e-5)
+    loop = split if split is not None else base_loop.copy()
+    start = pm.loop_start(loop)
+    tangent_in = pm.loop_tangent_end(loop)
+    tangent_out = pm.loop_tangent_start(loop)
+
+    x0, y0, x1, y1 = pm.loop_bbox(base_loop)
+    half_min_dim = 0.5 * min(x1 - x0, y1 - y0)
+    eq_radius = min(
+        math.sqrt(max(offline.area, 0.0) / math.pi),
+        max(half_min_dim, 0.0),
+    )
+    lead_in, lead_out, reduced = _make_leads(
+        start, tangent_in, tangent_out, role, layer, eq_radius,
+        thickness_cfg, config, warnings,
+    )
+    return Toolpath(
+        layer=layer,
+        role=role,
+        feed=feed,
+        kind=offline.kind,
+        start=start,
+        tangent_in=tangent_in,
+        tangent_out=tangent_out,
+        circle=offline.circle,
+        ring=pm.sample_loop(loop, flatten_tol),
+        segments=list(loop.segments),
+        lead_in=lead_in,
+        lead_out=lead_out,
+        lead_reduced=reduced,
+        source=source,
+        key=key,
+        base_loop=base_loop,
+        lead_fraction=lead_fraction,
+        lead_custom=override_fraction is not None,
+    )
+
+
 def build_toolpaths(
     contours_by_role: Dict[str, List[ContourFeature]],
     thickness_cfg: Dict[str, Any],
     config: Dict[str, Any],
     warnings: List[str],
+    lead_overrides: Optional[Dict[str, float]] = None,
 ) -> Dict[str, List[Toolpath]]:
     """Построить траектории реза для ролей ``inner`` и ``outer``.
 
     Координаты контуров должны быть уже сдвинуты под выбранную привязку 0,0.
+    ``lead_overrides`` задаёт для ключей ``inner:0`` / ``outer:0`` ... долю
+    длины смещённого контура, с которой должен начинаться рез. Ключи без
+    переопределения получают автоматическую точку врезки.
     """
     geo_cfg = config.get("geometry", {})
     half_kerf = float(thickness_cfg["kerf"]) / 2.0
@@ -578,52 +660,38 @@ def build_toolpaths(
         str((thickness_cfg.get("lead_in", {}) or {}).get("type", "none")).lower(),
         str((thickness_cfg.get("lead_out", {}) or {}).get("type", "none")).lower(),
     )
+    overrides = dict(lead_overrides or {})
     result: Dict[str, List[Toolpath]] = {"inner": [], "outer": []}
 
     for role in ("inner", "outer"):
         # Касательный вход имеет смысл только в углу контура.
         prefer_corner = role == "outer" and "tangent" in lead_types
-        for contour in contours_by_role.get(role, []):
+        for contour_index, contour in enumerate(contours_by_role.get(role, [])):
             offsets = _offset_contour(contour, role, half_kerf, config, warnings)
-            for offline in offsets:
-                feed = feeds[role]
-                loop = offline.loop
-                if loop is None:
-                    continue
-                anchor = choose_anchor_point(loop, prefer_corner)
-                split = pm.loop_split_at_point(loop, anchor)
-                if split is not None:
-                    loop = split
-                start = pm.loop_start(loop)
-                tangent_in = pm.loop_tangent_end(loop)
-                tangent_out = pm.loop_tangent_start(loop)
-
-                x0, y0, x1, y1 = pm.loop_bbox(loop)
-                half_min_dim = 0.5 * min(x1 - x0, y1 - y0)
-                eq_radius = min(
-                    math.sqrt(max(offline.area, 0.0) / math.pi),
-                    max(half_min_dim, 0.0),
+            single_part = len(offsets) == 1
+            for offset_index, offline in enumerate(offsets):
+                # Ключ привязан к исходному контуру (а не к текущему числу
+                # траекторий), чтобы ручная врезка не «переехала» на соседний
+                # контур, если при смене толщины один из контуров пропал.
+                key = (
+                    f"{role}:{contour_index}"
+                    if single_part
+                    else f"{role}:{contour_index}:{offset_index}"
                 )
-                lead_in, lead_out, reduced = _make_leads(
-                    start, tangent_in, tangent_out, role, contour.layer, eq_radius,
-                    thickness_cfg, config, warnings,
+                toolpath = _build_cut_toolpath(
+                    offline,
+                    role=role,
+                    layer=contour.layer,
+                    source=contour.source,
+                    feed=feeds[role],
+                    key=key,
+                    prefer_corner=prefer_corner,
+                    flatten_tol=flatten_tol,
+                    override_fraction=overrides.get(key),
+                    thickness_cfg=thickness_cfg,
+                    config=config,
+                    warnings=warnings,
                 )
-                result[role].append(
-                    Toolpath(
-                        layer=contour.layer,
-                        role=role,
-                        feed=feed,
-                        kind=offline.kind,
-                        start=start,
-                        tangent_in=tangent_in,
-                        tangent_out=tangent_out,
-                        circle=offline.circle,
-                        ring=pm.sample_loop(loop, flatten_tol),
-                        segments=list(loop.segments),
-                        lead_in=lead_in,
-                        lead_out=lead_out,
-                        lead_reduced=reduced,
-                        source=contour.source,
-                    )
-                )
+                if toolpath is not None:
+                    result[role].append(toolpath)
     return result

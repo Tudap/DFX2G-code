@@ -514,6 +514,89 @@ def split_segment(segment: Segment, point: Point2D) -> Tuple[Segment, Segment]:
     return segment.with_end(point), segment.with_start(point)
 
 
+def nearest_point_on_segment(
+    segment: Segment, point: Point2D
+) -> Tuple[Point2D, float, float]:
+    """Ближайшая точка сегмента: ``(точка, параметр t∈[0,1], расстояние)``."""
+    if isinstance(segment, Line):
+        direction = _sub(segment.end, segment.start)
+        length = _norm(direction)
+        if length <= 1e-12:
+            return segment.start, 0.0, _dist(point, segment.start)
+        unit = _unit(direction)
+        t = max(0.0, min(1.0, _dot(_sub(point, segment.start), unit) / length))
+        candidate = segment.point_at(t)
+        return candidate, t, _dist(point, candidate)
+
+    angle = _angle_of(_sub(point, segment.center))
+    if segment.contains_angle(angle, tol=1e-9):
+        candidate = segment.point_at_angle(angle)
+        if segment.is_full:
+            if segment.sweep > 0:
+                delta = (angle - segment.start_angle) % TAU
+            else:
+                delta = (segment.start_angle - angle) % TAU
+        elif segment.sweep > 0:
+            delta = (angle - segment.start_angle) % TAU
+        else:
+            delta = (segment.start_angle - angle) % TAU
+        t = max(0.0, min(1.0, delta / abs(segment.sweep)))
+        return candidate, t, _dist(point, candidate)
+
+    start, end = segment.start_point(), segment.end_point()
+    start_distance = _dist(point, start)
+    end_distance = _dist(point, end)
+    if start_distance <= end_distance:
+        return start, 0.0, start_distance
+    return end, 1.0, end_distance
+
+
+def loop_nearest_point(loop: Loop, point: Point2D) -> Tuple[Point2D, float, float]:
+    """Ближайшая точка замкнутого контура.
+
+    Возвращает ``(точка, доля длины от начала контура [0,1), расстояние)``.
+    Доля длины используется для запоминания выбранной оператором точки
+    врезки: она не зависит от сдвига координат и пересчёта смещения.
+    """
+    total = loop_length(loop)
+    if total <= 1e-15 or not loop.segments:
+        start = loop.start_point() if loop.segments else (0.0, 0.0)
+        return start, 0.0, _dist(point, start)
+
+    accumulated = 0.0
+    best_point = loop.start_point()
+    best_fraction = 0.0
+    best_distance = float("inf")
+    for segment in loop.segments:
+        candidate, t, distance = nearest_point_on_segment(segment, point)
+        if distance < best_distance:
+            best_point = candidate
+            best_distance = distance
+            best_fraction = (accumulated + t * segment.length) / total
+        accumulated += segment.length
+    return best_point, best_fraction % 1.0, best_distance
+
+
+def loop_point_at_fraction(loop: Loop, fraction: float) -> Point2D:
+    """Точка контура на заданной доле длины (``fraction`` по модулю 1)."""
+    if not loop.segments:
+        return (0.0, 0.0)
+    total = loop_length(loop)
+    if total <= 1e-15:
+        return loop.start_point()
+    target = (float(fraction) % 1.0) * total
+    accumulated = 0.0
+    for segment in loop.segments:
+        length = segment.length
+        if length <= 1e-15:
+            continue
+        if target <= accumulated + length + 1e-12:
+            t = max(0.0, min(1.0, (target - accumulated) / length))
+            return segment.point_at(t)
+        accumulated += length
+    return loop.start_point()
+
+
 def loop_split_at_point(loop: Loop, point: Point2D, tol: float = 1e-6) -> Optional[Loop]:
     """Перестроить контур так, чтобы он начинался в точке ``point``."""
     segments = loop.segments
