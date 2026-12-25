@@ -124,13 +124,33 @@ if TK_AVAILABLE:
             """Пиксельный размер с учётом масштаба DPI Windows."""
             return int(round(value * self._ui_scale))
 
+        def _screen_size_px(self) -> tuple[int, int]:
+            """Физический размер экрана в пикселях.
+
+            На Windows Tk после включения DPI-awareness может сообщать
+            winfo_screenwidth() в масштабированных единицах, поэтому берём
+            реальные пиксели напрямую из GetSystemMetrics.
+            """
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+
+                    width = int(ctypes.windll.user32.GetSystemMetrics(0))
+                    height = int(ctypes.windll.user32.GetSystemMetrics(1))
+                    if width > 0 and height > 0:
+                        return width, height
+                except Exception:  # pragma: no cover - не критично
+                    pass
+            return self.winfo_screenwidth(), self.winfo_screenheight()
+
         def _apply_initial_geometry(self) -> None:
+            screen_width, screen_height = self._screen_size_px()
             width, height, min_width, min_height = initial_window_metrics(
-                self._ui_scale,
-                self.winfo_screenwidth(),
-                self.winfo_screenheight(),
+                self._ui_scale, screen_width, screen_height
             )
-            self.geometry(f"{width}x{height}")
+            x = max(0, (screen_width - width) // 2)
+            y = max(0, (screen_height - height) // 3)
+            self.geometry(f"{width}x{height}+{x}+{y}")
             self.minsize(min_width, min_height)
 
         def _set_window_icon(self) -> None:
