@@ -138,3 +138,15 @@ def test_gui_preview_and_lead_editing(tmp_path):
         assert app.plan.code == before
     finally:
         app.destroy()
+
+
+def test_initial_window_metrics_scale_with_windows_dpi():
+    # 100%: базовый размер как раньше
+    assert gui.initial_window_metrics() == (1320, 880, 1060, 700)
+    # 200% (например, 2560x1440 при масштабе Windows 200%): окно растёт,
+    # но остаётся в пределах экрана, а minsize не больше самой ширины/высоты
+    assert gui.initial_window_metrics(2.0, 2560, 1440) == (2520, 1340, 2120, 1340)
+    # Маленький экран: размеры обрезаются по экрану
+    width, height, min_width, min_height = gui.initial_window_metrics(1.5, 1366, 768)
+    assert width <= 1366 and height <= 768
+    assert min_width <= width and min_height <= height

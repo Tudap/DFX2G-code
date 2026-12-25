@@ -37,6 +37,34 @@ ORIGIN_LABELS = {
 }
 
 
+
+BASE_WINDOW_SIZE = (1320, 880)
+BASE_MIN_SIZE = (1060, 700)
+
+
+def initial_window_metrics(
+    dpi_scale: float = 1.0, screen_width: int = 0, screen_height: int = 0
+) -> tuple[int, int, int, int]:
+    """Размеры окна (ширина, высота, мин. ширина, мин. высота) с учётом DPI.
+
+    Tk масштабирует шрифты по системному DPI Windows, а ``geometry()`` и
+    ``minsize()`` задаются в физических пикселях. Поэтому на 150–200% базовый
+    размер умножается на DPI-фактор, а результат ограничивается экраном.
+    """
+    scale = max(1.0, float(dpi_scale or 1.0))
+    width = int(round(BASE_WINDOW_SIZE[0] * scale))
+    height = int(round(BASE_WINDOW_SIZE[1] * scale))
+    min_width = int(round(BASE_MIN_SIZE[0] * scale))
+    min_height = int(round(BASE_MIN_SIZE[1] * scale))
+    if screen_width > 0:
+        width = min(width, max(640, screen_width - 40))
+    if screen_height > 0:
+        height = min(height, max(480, screen_height - 100))
+    min_width = min(min_width, width)
+    min_height = min(min_height, height)
+    return width, height, min_width, min_height
+
+
 if TK_AVAILABLE:
     from preview_canvas import PreviewCanvas
 
@@ -45,13 +73,13 @@ if TK_AVAILABLE:
 
         def __init__(self, config_path: Optional[str] = None):
             super().__init__()
+            self._ui_scale = self._detect_ui_scale()
             self.title(
                 f"DFX2G-code {version.APP_VERSION} — "
                 "управляющая программа для плазменного станка"
             )
             self._set_window_icon()
-            self.geometry("1320x880")
-            self.minsize(1060, 700)
+            self._apply_initial_geometry()
 
             self.config_path = config_path
             self.config: Dict[str, Any] = settings.load_config(config_path)
@@ -82,6 +110,28 @@ if TK_AVAILABLE:
 
             self._build_ui()
             self._init_defaults()
+
+        def _detect_ui_scale(self) -> float:
+            """Во сколько раз Windows масштабирует интерфейс (1.0 = 96 DPI)."""
+            if sys.platform != "win32":
+                return 1.0
+            try:
+                return max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+            except Exception:  # pragma: no cover - не критично для работы
+                return 1.0
+
+        def _px(self, value: float) -> int:
+            """Пиксельный размер с учётом масштаба DPI Windows."""
+            return int(round(value * self._ui_scale))
+
+        def _apply_initial_geometry(self) -> None:
+            width, height, min_width, min_height = initial_window_metrics(
+                self._ui_scale,
+                self.winfo_screenwidth(),
+                self.winfo_screenheight(),
+            )
+            self.geometry(f"{width}x{height}")
+            self.minsize(min_width, min_height)
 
         def _set_window_icon(self) -> None:
             """Иконка окна/панели задач из ресурсов сборки (если файл есть)."""
@@ -167,7 +217,7 @@ if TK_AVAILABLE:
 
             canvas_wrap = ttk.Frame(layers_frame)
             canvas_wrap.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-            self.layers_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, height=135)
+            self.layers_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, height=self._px(135))
             scrollbar = ttk.Scrollbar(canvas_wrap, orient="vertical", command=self.layers_canvas.yview)
             self.layers_canvas.configure(yscrollcommand=scrollbar.set)
             self.layers_canvas.pack(side="left", fill="both", expand=True)
@@ -205,7 +255,7 @@ if TK_AVAILABLE:
                 text="Если папка не указана, .tap сохраняется рядом с DXF. "
                 "Имя файла: <имя>_<толщина>мм.tap",
                 foreground="#555555",
-                wraplength=390,
+                wraplength=self._px(390),
                 justify="left",
             ).pack(anchor="w", pady=(0, 6))
 
@@ -220,7 +270,7 @@ if TK_AVAILABLE:
                 left,
                 textvariable=self.status_var,
                 foreground="#0B5CAD",
-                wraplength=390,
+                wraplength=self._px(390),
                 justify="left",
             )
             self.status_label.pack(fill="x", pady=(2, 0))
@@ -276,7 +326,7 @@ if TK_AVAILABLE:
             self.preview_hint_label = ttk.Label(
                 preview_frame,
                 textvariable=self.preview_hint_var,
-                wraplength=760,
+                wraplength=self._px(760),
                 justify="left",
             )
             self.preview_hint_label.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 6))
